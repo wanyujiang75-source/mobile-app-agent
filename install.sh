@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One-click local installer for Mobile App Agent (Codex Plugin + Custom Agent + 4 Skills)
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+VERSION="1.0.0"
+
+CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+SKILLS_DIR="$CODEX_HOME/skills"
+AGENTS_DIR="$CODEX_HOME/agents"
+PLUGIN_DEST="$HOME/plugins/mobile-app-agent"
+PLUGIN_CACHE="$CODEX_HOME/plugins/cache/personal/mobile-app-agent/$VERSION"
+MARKETPLACE_FILE="$HOME/.agents/plugins/marketplace.json"
+CONFIG_FILE="$CODEX_HOME/config.toml"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "错误：未找到 python3，请先安装 Python 3.11+ 后重试。" >&2
+  exit 1
+fi
+
+echo "==> 1/5 安装 4 个本地移动测试 Skills 到 $SKILLS_DIR ..."
+mkdir -p "$SKILLS_DIR"
+for skill in mobile-app-agent mobile-test-design mobile-e2e-local mobile-test-report; do
+  rm -rf "$SKILLS_DIR/$skill"
+  cp -R "$SCRIPT_DIR/skills/$skill" "$SKILLS_DIR/$skill"
+  find "$SKILLS_DIR/$skill" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+done
+chmod +x \
+  "$SKILLS_DIR/mobile-test-design/scripts/validate_cases.py" \
+  "$SKILLS_DIR/mobile-e2e-local/scripts/local_device.py" \
+  "$SKILLS_DIR/mobile-test-report/scripts/build_report.py"
+
+echo "==> 2/5 安装自定义 Agent (@mobile-app-agent) 到 $AGENTS_DIR ..."
+mkdir -p "$AGENTS_DIR"
+cp "$SCRIPT_DIR/agents/mobile-app-agent.toml" "$AGENTS_DIR/mobile-app-agent.toml"
+
+echo "==> 3/5 同步 Codex 本地插件到 $PLUGIN_DEST 与缓存目录 ..."
+if [[ "$SCRIPT_DIR" != "$PLUGIN_DEST" ]]; then
+  mkdir -p "$(dirname "$PLUGIN_DEST")"
+  rm -rf "$PLUGIN_DEST"
+  cp -R "$SCRIPT_DIR" "$PLUGIN_DEST"
+  rm -rf "$PLUGIN_DEST/.git"
+  find "$PLUGIN_DEST" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+fi
+mkdir -p "$(dirname "$PLUGIN_CACHE")"
+rm -rf "$PLUGIN_CACHE"
+cp -R "$PLUGIN_DEST" "$PLUGIN_CACHE"
+rm -rf "$PLUGIN_CACHE/.git"
+find "$PLUGIN_CACHE" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+
+echo "==> 4/5 注册本地插件市场与 ~/.codex/config.toml ..."
+python3 - "$HOME" "$MARKETPLACE_FILE" "$CONFIG_FILE" "$AGENTS_DIR/mobile-app-agent.toml" <<'PY'
+import json
+import shutil
+import sys
+import tomllib
+from pathlib import Path
+
+home_dir = sys.argv[1]
+mp_path = Path(sys.argv[2])
+cfg_path = Path(sys.argv[3])
+agent_path = Path(sys.argv[4])
+
+# Update ~/.agents/plugins/marketplace.json
+mp_path.parent.mkdir(parents=True, exist_ok=True)
+if mp_path.is_file():
+    data = json.loads(mp_path.read_text(encoding="utf-8"))
+else:
+    data = {
+        "name": "personal",
+        "interface": {"displayName": "Personal"},
+        "plugins": [],
+    }
+plugins = [p for p in data.get("plugins", []) if p.get("name") != "mobile-app-agent"]
+plugins.append({
+    "name": "mobile-app-agent",
+    "source": {"source": "local", "path": "./plugins/mobile-app-agent"},
+    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+    "category": "Productivity",
+})
+data["plugins"] = plugins
+mp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+# Update ~/.codex/config.toml safely with backup
+cfg_path.parent.mkdir(parents=True, exist_ok=True)
+if cfg_path.is_file():
+    bak = cfg_path.with_name(cfg_path.name + ".bak_mobile_app_agent")
+    if not bak.exists():
+        shutil.copy2(cfg_path, bak)
+    text = cfg_path.read_text(encoding="utf-8")
+else:
+    text = ""
+
+plugin_header = '[plugins."mobile-app-agent@personal"]'
+if plugin_header not in text:
+    text = text.rstrip() + ("\n\n" if text.strip() else "") + f'{plugin_header}\nenabled = true\n'
+
+market_header = '[marketplaces.personal]'
+if market_header not in text:
+    escaped_home = home_dir.replace("\\", "\\\\").replace('"', '\\"')
+    text = text.rstrip() + f'\n\n{market_header}\nsource_type = "local"\nsource = "{escaped_home}"\n'
+
+cfg_path.write_text(text, encoding="utf-8")
+
+# Validate TOML syntax
+tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+tomllib.loads(agent_path.read_text(encoding="utf-8"))
+PY
+
+echo "==> 5/5 自检脚本运行..."
+python3 "$SKILLS_DIR/mobile-e2e-local/scripts/local_device.py" wda status >/dev/null
+
+echo ""
+echo "✅ Mobile App Agent (v$VERSION) 安装完成！"
+echo ""
+echo "下一步："
+echo "  1. 重启 Codex App（或新开一个终端 codex 会话）。"
+echo "  2. 在输入框输入 @Mobile 选中「Mobile App Agent」，或使用 \$mobile-app-agent 开始测试。"
+echo "  3. 可选快速检查本机设备：python3 ~/.codex/skills/mobile-e2e-local/scripts/local_device.py devices --fast"

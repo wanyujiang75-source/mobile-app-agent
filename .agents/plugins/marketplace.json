@@ -1,0 +1,20 @@
+{
+  "name": "mobile-app-agent-marketplace",
+  "interface": {
+    "displayName": "Mobile App Agent"
+  },
+  "plugins": [
+    {
+      "name": "mobile-app-agent",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

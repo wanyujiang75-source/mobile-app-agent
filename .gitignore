@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.wda_state/
+.wda-derived-data/
+.page_map.json
+artifacts/
+qa-report/

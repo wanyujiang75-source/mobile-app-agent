@@ -1,0 +1,23 @@
+{
+  "name": "mobile-app-agent",
+  "version": "1.0.0",
+  "description": "本地独立版移动测试 App Agent 插件：整合用例设计校验、Android/iOS 真机高速批量跑测（常驻 WDA、精简 UI 树、自动二次复现）与离线 HTML/JSON 验收报告。",
+  "author": {
+    "name": "Local developer"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Mobile App Agent",
+    "shortDescription": "点名插件即可完成 App 用例设计、Android/iOS 真机高速跑测、失败二次复现与离线报告。",
+    "longDescription": "本地独立运行的移动端自动化测试专家插件：包含 mobile-app-agent 总控编排、mobile-test-design 用例契约校验、mobile-e2e-local 高速真机执行引擎（支持常驻 WDA 与 test-without-building 缓存、批量 run-suite、智能 --no-reinstall-driver、精简 UI 树与页面缓存、iOS 原生 predicate 查找及失败自动二次复现）以及 mobile-test-report 离线 HTML/JSON 报告渲染。",
+    "developerName": "Local developer",
+    "category": "Productivity",
+    "capabilities": [
+      "Android USB & AVD E2E",
+      "iOS Real Device WDA",
+      "Auto 2nd-Attempt Defect Reproduction",
+      "Offline HTML/JSON QA Report"
+    ],
+    "defaultPrompt": "使用 Mobile App Agent，先检查本机在线设备并按需求拆解校验测试用例，确认后通过 run-suite 批量跑测并生成离线验收报告。"
+  }
+}
