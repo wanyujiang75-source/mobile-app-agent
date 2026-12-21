@@ -1,5 +1,5 @@
 ---
-name: mobile-test-report
+name: app-test-report
 description: Local deterministic mobile QA report generator for Codex. Use when a mobile test run has finished and needs a downloadable offline report.html and report.json bound to the frozen requirement, execution logs, base64 PNG evidence, and confirmed/pending defect classifications.
 ---
 

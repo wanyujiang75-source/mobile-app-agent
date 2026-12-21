@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone high-speed Android & iOS real-device CLI for Codex mobile-e2e-local.
+"""Standalone high-speed Android & iOS real-device CLI for Codex app-test-runner.
 
 Subcommands:
   devices   - Concurrently discover Android (USB/AVD) & physical iOS devices (--platform, --serial, --fast).

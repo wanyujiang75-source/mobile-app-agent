@@ -1,5 +1,5 @@
 ---
-name: mobile-e2e-local
+name: app-test-runner
 description: High-speed local Android and iOS real-device E2E testing skill for Codex. Supports concurrent device discovery, persistent iOS WDA daemon with test-without-building cache, compact UI tree inspection, per-build page map cache, smart --no-reinstall-driver, native iOS predicate selectors with XPath fallback, batch run-suite execution, and automatic 2nd-attempt defect reproduction.
 ---
 

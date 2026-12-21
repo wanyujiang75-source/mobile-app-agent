@@ -1,5 +1,5 @@
 ---
-name: mobile-test-design
+name: app-test-design
 description: Local mobile test case design and contract validation for Codex. Use when turning a PRD or feature requirement into structured, observable mobile test cases (cases.json) with auto/manual classification and verifying schema compliance before running device tests.
 ---
 
@@ -33,4 +33,4 @@ description: Local mobile test case design and contract validation for Codex. Us
 python3 <本技能目录>/scripts/validate_cases.py cases.json --requirement-id REQ-001
 ```
 
-多需求时可重复传入 `--requirement-id REQ-001 --requirement-id REQ-002`。校验通过后向用户呈现用例清单并确认执行范围，再交由 `$mobile-e2e-local` 执行。
+多需求时可重复传入 `--requirement-id REQ-001 --requirement-id REQ-002`。校验通过后向用户呈现用例清单并确认执行范围，再交由 `$app-test-runner` 执行。

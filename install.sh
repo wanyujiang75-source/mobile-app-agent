@@ -20,15 +20,19 @@ fi
 
 echo "==> 1/5 安装 4 个本地移动测试 Skills 到 $SKILLS_DIR ..."
 mkdir -p "$SKILLS_DIR"
-for skill in mobile-app-agent mobile-test-design mobile-e2e-local mobile-test-report; do
+# Clean legacy skill names if upgrading from an earlier install
+for legacy in mobile-test-design mobile-e2e-local mobile-test-report; do
+  rm -rf "$SKILLS_DIR/$legacy"
+done
+for skill in mobile-app-agent app-test-design app-test-runner app-test-report; do
   rm -rf "$SKILLS_DIR/$skill"
   cp -R "$SCRIPT_DIR/skills/$skill" "$SKILLS_DIR/$skill"
   find "$SKILLS_DIR/$skill" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 done
 chmod +x \
-  "$SKILLS_DIR/mobile-test-design/scripts/validate_cases.py" \
-  "$SKILLS_DIR/mobile-e2e-local/scripts/local_device.py" \
-  "$SKILLS_DIR/mobile-test-report/scripts/build_report.py"
+  "$SKILLS_DIR/app-test-design/scripts/validate_cases.py" \
+  "$SKILLS_DIR/app-test-runner/scripts/local_device.py" \
+  "$SKILLS_DIR/app-test-report/scripts/build_report.py"
 
 echo "==> 2/5 安装自定义 Agent (@mobile-app-agent) 到 $AGENTS_DIR ..."
 mkdir -p "$AGENTS_DIR"
@@ -108,7 +112,7 @@ tomllib.loads(agent_path.read_text(encoding="utf-8"))
 PY
 
 echo "==> 5/5 自检脚本运行..."
-python3 "$SKILLS_DIR/mobile-e2e-local/scripts/local_device.py" wda status >/dev/null
+python3 "$SKILLS_DIR/app-test-runner/scripts/local_device.py" wda status >/dev/null
 
 echo ""
 echo "✅ Mobile App Agent (v$VERSION) 安装完成！"
@@ -116,4 +120,4 @@ echo ""
 echo "下一步："
 echo "  1. 重启 Codex App（或新开一个终端 codex 会话）。"
 echo "  2. 在输入框输入 @Mobile 选中「Mobile App Agent」，或使用 \$mobile-app-agent 开始测试。"
-echo "  3. 可选快速检查本机设备：python3 ~/.codex/skills/mobile-e2e-local/scripts/local_device.py devices --fast"
+echo "  3. 可选快速检查本机设备：python3 ~/.codex/skills/app-test-runner/scripts/local_device.py devices --fast"

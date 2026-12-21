@@ -1,13 +1,13 @@
 # Mobile App Agent（Codex 本地独立高速版）
 
 面向 OpenAI Codex（桌面端 & CLI）的本地移动端测试插件与技能套件，**无需部署线上平台**即可在本地完成：
-1. **需求拆解与契约校验**（`mobile-test-design`）：输出结构化 `cases.json` 并用 `validate_cases.py` 校验；
-2. **Android / iOS 真机高速批量执行**（`mobile-e2e-local`）：
+1. **需求拆解与契约校验**（`app-test-design`）：输出结构化 `cases.json` 并用 `validate_cases.py` 校验；
+2. **Android / iOS 真机高速批量执行**（`app-test-runner`）：
    - 并发设备探测（`devices --fast` 亚秒级响应）；
    - iOS 常驻 WDA 守护（`wda start/status/stop` + `xcodebuild test-without-building` 缓存）；
    - 精简 UI 树抓取（`inspect --compact`，保留无文本可点击图标及最近父/同级锚点）与按 `(app_id, app_build)` 分桶的 `page-map` 缓存；
    - 批量 `run-suite` 执行（`launch-v1` 不清登录态、智能 `--no-reinstall-driver`、iOS 原生 `predicate string` 查找与自动 XPath 回退、失败自动二次复现定性 `confirmed_defect` / `pending_confirmation`）；
-3. **确定性离线验收报告**（`mobile-test-report`）：从 `manifest.json` 渲染单文件 `report.html` 与结构化 `report.json`。
+3. **确定性离线验收报告**（`app-test-report`）：从 `manifest.json` 渲染单文件 `report.html` 与结构化 `report.json`。
 
 ---
 
@@ -45,7 +45,7 @@ bash install.sh
 
 安装完成后**重启 Codex App（或新开一个 `codex` 会话）**，在输入框直接点名：
 - **`@Mobile App Agent`**（输入框打 `@Mobile` 自动弹出）
-- 或 **`$mobile-app-agent`**（也可单独调用 `$mobile-test-design` / `$mobile-e2e-local` / `$mobile-test-report`）
+- 或 **`$mobile-app-agent`**（也可单独调用 `$app-test-design` / `$app-test-runner` / `$app-test-report`）
 
 示例提示词：
 > `@Mobile App Agent 按这份需求文档对本机连接的 Android/iOS 真机上的目标 App 拆解测试用例，确认后用 run-suite 批量跑测并输出离线 HTML 验收报告。`
@@ -64,18 +64,18 @@ bash install.sh
 
 ```bash
 # 1. 极速查看本机在线设备
-python3 ~/.codex/skills/mobile-e2e-local/scripts/local_device.py devices --fast
+python3 ~/.codex/skills/app-test-runner/scripts/local_device.py devices --fast
 
 # 2. iOS 真机整轮测试前启动常驻 WDA（测完务必 stop 释放设备锁）
-python3 ~/.codex/skills/mobile-e2e-local/scripts/local_device.py wda start --serial <UDID>
-python3 ~/.codex/skills/mobile-e2e-local/scripts/local_device.py wda stop --serial <UDID>
+python3 ~/.codex/skills/app-test-runner/scripts/local_device.py wda start --serial <UDID>
+python3 ~/.codex/skills/app-test-runner/scripts/local_device.py wda stop --serial <UDID>
 
 # 3. 抓取精简 UI 树与现场截图
-python3 ~/.codex/skills/mobile-e2e-local/scripts/local_device.py inspect --platform ios --serial <UDID> --app-id <BUNDLE_ID> --compact --out ./artifacts/inspect
+python3 ~/.codex/skills/app-test-runner/scripts/local_device.py inspect --platform ios --serial <UDID> --app-id <BUNDLE_ID> --compact --out ./artifacts/inspect
 
 # 4. 批量执行套件并自动产出 manifest.json
-python3 ~/.codex/skills/mobile-e2e-local/scripts/local_device.py run-suite --platform android --serial <SERIAL> --app-id <PACKAGE> --flows-dir ./flows --out ./artifacts/suite-01
+python3 ~/.codex/skills/app-test-runner/scripts/local_device.py run-suite --platform android --serial <SERIAL> --app-id <PACKAGE> --flows-dir ./flows --out ./artifacts/suite-01
 
 # 5. 生成离线 HTML / JSON 报告
-python3 ~/.codex/skills/mobile-test-report/scripts/build_report.py ./artifacts/suite-01/manifest.json --output-dir ./qa-report
+python3 ~/.codex/skills/app-test-report/scripts/build_report.py ./artifacts/suite-01/manifest.json --output-dir ./qa-report
 ```
