@@ -17,7 +17,7 @@
 
 ```bash
 # 从 Git 仓库安装
-git clone <你的仓库地址> mobile-app-agent
+git clone https://github.com/wanyujiang75-source/mobile-app-agent.git
 cd mobile-app-agent
 bash install.sh
 ```
@@ -32,10 +32,11 @@ bash install.sh
 
 > `install.sh` 会自动备份原有的 `~/.codex/config.toml`（为 `config.toml.bak_mobile_app_agent`），写入 Skills、自定义 Agent 与本地插件注册，并自动做 TOML/脚本自检。
 
-### 方式二：通过 Codex 插件市场直接安装（仅推成 Git 仓库后可用）
+### 方式二：通过 Codex 插件市场直接安装
 
 本仓库已内置 `.codex-plugin/plugin.json` 与 `.agents/plugins/marketplace.json`：
-1. 在 Codex App 打开 **Plugins → Add Marketplace**（或在 CLI 中执行 `/plugins`），填入本仓库 Git URL；
+1. 在 Codex App 打开 **Plugins → Add Marketplace**（或在 CLI 中执行 `/plugins`），填入仓库地址：
+   `https://github.com/wanyujiang75-source/mobile-app-agent.git`
 2. 安装并启用 **`Mobile App Agent`**。
 
 ---

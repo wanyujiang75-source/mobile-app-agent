@@ -3,8 +3,11 @@
   "version": "1.0.0",
   "description": "本地独立版移动测试 App Agent 插件：整合用例设计校验、Android/iOS 真机高速批量跑测（常驻 WDA、精简 UI 树、自动二次复现）与离线 HTML/JSON 验收报告。",
   "author": {
-    "name": "Local developer"
+    "name": "wanyujiang75-source"
   },
+  "homepage": "https://github.com/wanyujiang75-source/mobile-app-agent",
+  "repository": "https://github.com/wanyujiang75-source/mobile-app-agent",
+  "license": "MIT",
   "skills": "./skills/",
   "interface": {
     "displayName": "Mobile App Agent",
