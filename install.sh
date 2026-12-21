@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-click local installer for Mobile App Agent (Codex Plugin + Custom Agent + 4 Skills)
+# One-click local installer for Mobile App Agent (Codex Plugin + Custom Agent + 5 Skills)
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 SKILLS_DIR="$CODEX_HOME/skills"
@@ -18,19 +18,20 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> 1/5 安装 4 个本地移动测试 Skills 到 $SKILLS_DIR ..."
+echo "==> 1/5 安装 5 个本地移动测试 Skills 到 $SKILLS_DIR ..."
 mkdir -p "$SKILLS_DIR"
 # Clean legacy skill names if upgrading from an earlier install
 for legacy in mobile-test-design mobile-e2e-local mobile-test-report; do
   rm -rf "$SKILLS_DIR/$legacy"
 done
-for skill in mobile-app-agent app-test-design app-test-runner app-test-report; do
+for skill in mobile-app-agent app-test-design app-test-review app-test-runner app-test-report; do
   rm -rf "$SKILLS_DIR/$skill"
   cp -R "$SCRIPT_DIR/skills/$skill" "$SKILLS_DIR/$skill"
   find "$SKILLS_DIR/$skill" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 done
 chmod +x \
   "$SKILLS_DIR/app-test-design/scripts/validate_cases.py" \
+  "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" \
   "$SKILLS_DIR/app-test-runner/scripts/local_device.py" \
   "$SKILLS_DIR/app-test-report/scripts/build_report.py"
 
@@ -46,8 +47,8 @@ if [[ "$SCRIPT_DIR" != "$PLUGIN_DEST" ]]; then
   rm -rf "$PLUGIN_DEST/.git"
   find "$PLUGIN_DEST" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 fi
+rm -rf "$(dirname "$PLUGIN_CACHE")"
 mkdir -p "$(dirname "$PLUGIN_CACHE")"
-rm -rf "$PLUGIN_CACHE"
 cp -R "$PLUGIN_DEST" "$PLUGIN_CACHE"
 rm -rf "$PLUGIN_CACHE/.git"
 find "$PLUGIN_CACHE" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
@@ -112,6 +113,7 @@ tomllib.loads(agent_path.read_text(encoding="utf-8"))
 PY
 
 echo "==> 5/5 自检脚本运行..."
+python3 "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" --help >/dev/null
 python3 "$SKILLS_DIR/app-test-runner/scripts/local_device.py" wda status >/dev/null
 
 echo ""

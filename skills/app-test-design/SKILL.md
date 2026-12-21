@@ -33,4 +33,4 @@ description: Local mobile test case design and contract validation for Codex. Us
 python3 <本技能目录>/scripts/validate_cases.py cases.json --requirement-id REQ-001
 ```
 
-多需求时可重复传入 `--requirement-id REQ-001 --requirement-id REQ-002`。校验通过后向用户呈现用例清单并确认执行范围，再交由 `$app-test-runner` 执行。
+多需求时可重复传入 `--requirement-id REQ-001 --requirement-id REQ-002`。校验通过后，先交由 `$app-test-review` 执行极速单轮 AI 预审并产出最新定稿，再将最新版用例清单与精简预审摘要交给用户做人工确认，确认后交由 `$app-test-runner` 执行。
