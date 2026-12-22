@@ -1,13 +1,12 @@
-# Mobile App Agent（Codex 本地独立高速版）
+# Mobile App Agent v1.2.0（Codex 本地独立版）
 
 面向 OpenAI Codex（桌面端 & CLI）的本地移动端测试插件与技能套件，**无需部署线上平台**即可在本地完成：
 1. **需求拆解与契约校验**（`app-test-design`）：输出结构化 `cases.json` 并用 `validate_cases.py` 校验；
 2. **极速 AI 预审 + 人工终审**（`app-test-review`）：先运行 `< 0.1s` 静态质检脚本 `lint_cases.py`（抓模糊断言、假 `auto`/假 `manual`、画板噪声/删除线、重复用例、破坏性顺序），再做**最多 1 轮**高信噪比补漏与去重（防拖慢、防膨胀），只将**最新修订版 + 精简预审摘要**交给人工审核确认；
 3. **Android / iOS 真机高速批量执行**（`app-test-runner`）：
-   - 并发设备探测（`devices --fast` 亚秒级响应）；
-   - iOS 常驻 WDA 守护（`wda start/status/stop` + `xcodebuild test-without-building` 缓存）；
-   - 精简 UI 树抓取（`inspect --compact`，保留无文本可点击图标及最近父/同级锚点）与按 `(app_id, app_build)` 分桶的 `page-map` 缓存；
-   - 批量 `run-suite` 执行（`launch-v1` 不清登录态、智能 `--no-reinstall-driver`、iOS 原生 `predicate string` 查找与自动 XPath 回退、失败自动二次复现定性 `confirmed_defect` / `pending_confirmation`）；
+   - **极速探索 + 统一 YAML**：探索阶段优先用 [callstack/agent-device](https://github.com/callstack/agent-device) 的 `@ref` 精简快照（省 90%+ Token），统一输出干净通用的标准 **Maestro `.yaml`**（同时向后兼容 `.ad`）；
+   - **平台智能双引擎（`--engine auto`）**：Android `.yaml` 优先走更快的 Maestro 2.12.1（含 `--no-reinstall-driver` 与全语法支持，缺 Maestro 时自动走 `agent-device`）；iOS `.yaml` 优先走 `agent-device --maestro` 共享单会话（无需预启动 WDA），遇超子集语法自动单条回退 WDA；
+   - 两条路径均遵守 `launch-v1`，每次尝试前重启 App 且不清登录态。断言失败默认复现一次，根据失败现场 PNG 区分 `confirmed_defect` 与 `pending_confirmation`；
 4. **确定性离线验收报告**（`app-test-report`）：从 `manifest.json` 渲染单文件 `report.html` 与结构化 `report.json`。
 
 ---
@@ -23,10 +22,10 @@ cd mobile-app-agent
 bash install.sh
 ```
 
-若收到离线压缩包 `mobile-app-agent-v1.1.0.tar.gz`：
+若收到离线压缩包 `mobile-app-agent-v1.2.0.tar.gz`：
 
 ```bash
-tar -xzf mobile-app-agent-v1.1.0.tar.gz
+tar -xzf mobile-app-agent-v1.2.0.tar.gz
 cd mobile-app-agent
 bash install.sh
 ```
@@ -58,29 +57,58 @@ bash install.sh
 | 能力 | 依赖工具 |
 | --- | --- |
 | 基础（用例校验 + 报告生成） | Python 3.11+（零第三方依赖） |
-| Android 真机 / 本地模拟器 | `adb`（Android Platform Tools）+ `maestro` 2.12.1 + Java |
-| iOS 真机（macOS） | Xcode（`xcrun devicectl` + `xcodebuild` + 登录有效 Apple ID）+ `appium-webdriveragent`（`WebDriverAgent.xcodeproj`）+ 可选 `iproxy`（`brew install libimobiledevice`） |
+| Android 真机 / 本地模拟器 | `adb`（Android Platform Tools）；legacy 还需 Maestro 2.12.1 + Java |
+| iOS 真机（macOS） | Xcode（`xcrun devicectl` + `xcodebuild` + 登录有效 Apple ID）；legacy 还需 `appium-webdriveragent`（`WebDriverAgent.xcodeproj`），可选 `iproxy` |
+| 可选高速引擎 | [Node.js 22.12+](https://github.com/callstack/agent-device#quick-start)、agent-device ≥ 0.22.8 及相应回放插件 |
+
+### 启用高速引擎（可选）
+
+```bash
+npm install -g agent-device
+agent-device plugins add @agent-device/replay @agent-device/maestro
+```
+
+不装 Node 或 agent-device 也能安装本插件。用 `devices --fast` 查看 `tools.agent_device` 和 `tools.agent_device_plugins`。为确保 YAML 可以自动回退，请保留对应平台的 legacy 依赖。
+
+| `--engine` | `.yaml` / `.yml`（推荐统一格式） | `.ad`（向后兼容） |
+| --- | --- | --- |
+| `auto`（默认） | **Android**：已装 Maestro 时直走更快的 Maestro（全语法支持），否则走 `agent-device --maestro`；**iOS**：优先 `agent-device --maestro` 共享单会话，缺插件或遇设备状态命令自动回退 WDA | 必须有 `agent-device` + `@agent-device/replay` |
+| `agent-device` | 强制走 `@agent-device/maestro`（不自动回退） | 原生回放 |
+| `legacy` | 强制走 Android Maestro / iOS WDA | 不支持，请改用 YAML |
+
+若 `auto` 回放 YAML 时发现不支持的命令、字段或缺失插件，该条用例自动改走 legacy，日志中记录 `[engine-fallback: agent-device -> legacy]`。真实断言失败不切换引擎。用 `run-flow` 的 `result.engine` 和 `run-suite` 的 `engines_used` 查看执行路径。
 
 ## 常用本地命令速查
 
+示例使用脚本安装后的路径，请先设置实际 Android 设备号 `SERIAL` 和应用包名 `APP_ID`。用例经 AI 预审并由人工确认后再操作设备。
+
 ```bash
-# 0. 用例契约校验 + 0.05s 质量静态预审
+# 0. 用例契约校验 + 质量静态预审
 python3 ~/.codex/skills/app-test-design/scripts/validate_cases.py cases.json --requirement-id REQ-001 \
   && python3 ~/.codex/skills/app-test-review/scripts/lint_cases.py cases.json --requirement-id REQ-001 --strict
 
-# 1. 极速查看本机在线设备
-python3 ~/.codex/skills/app-test-runner/scripts/local_device.py devices --fast
+# 1. 查看在线设备和可用引擎
+RUNNER="$HOME/.codex/skills/app-test-runner/scripts/local_device.py"
+python3 "$RUNNER" devices --fast
 
-# 2. iOS 真机整轮测试前启动常驻 WDA（测完务必 stop 释放设备锁）
-python3 ~/.codex/skills/app-test-runner/scripts/local_device.py wda start --serial <UDID>
-python3 ~/.codex/skills/app-test-runner/scripts/local_device.py wda stop --serial <UDID>
+# 2. 可选：用 agent-device 极速探索真实页面 @ref，探明控件后写成标准 ./flows/TC-001.yaml
+mkdir -p ./flows
+agent-device open "$APP_ID" --platform android --serial "$SERIAL" --session explore-001
+agent-device press @e3 --settle --session explore-001
+agent-device close --session explore-001
 
-# 3. 抓取精简 UI 树与现场截图
-python3 ~/.codex/skills/app-test-runner/scripts/local_device.py inspect --platform ios --serial <UDID> --app-id <BUNDLE_ID> --compact --out ./artifacts/inspect
+# 3. 可选：只调试单条 YAML
+python3 "$RUNNER" run-flow --engine auto --platform android --serial "$SERIAL" \
+  --app-id "$APP_ID" --flow ./flows/TC-001.yaml --case-id TC-001
 
-# 4. 批量执行套件并自动产出 manifest.json
-python3 ~/.codex/skills/app-test-runner/scripts/local_device.py run-suite --platform android --serial <SERIAL> --app-id <PACKAGE> --flows-dir ./flows --out ./artifacts/suite-01
+# 4. 按文件名排序批量执行 .yaml / .yml（兼容 .ad），增量生成 manifest.json
+python3 "$RUNNER" run-suite --engine auto --platform android --serial "$SERIAL" \
+  --app-id "$APP_ID" --flows-dir ./flows --out ./artifacts/suite-01
 
 # 5. 生成离线 HTML / JSON 报告
 python3 ~/.codex/skills/app-test-report/scripts/build_report.py ./artifacts/suite-01/manifest.json --output-dir ./qa-report
 ```
+
+直接调用 agent-device 时，iOS 用 `--platform ios --udid "$UDID"`；Python 执行器则用 `--platform ios --serial "$UDID"`。仅 legacy iOS 需要 WDA。录制、导出 YAML 和 legacy 探查示例见 [app-test-runner](skills/app-test-runner/SKILL.md)。
+
+每份报告限同一需求下 1–32 个唯一用例 ID，单张 PNG 不超过 2 MiB，含截图的清单不超过 12 MiB。截图较大时请分批执行；不要把同名的录制文件和导出的 YAML 放在同一套件目录。禁止清除应用数据；同账号写入场景禁止用 `--serials` 并发。

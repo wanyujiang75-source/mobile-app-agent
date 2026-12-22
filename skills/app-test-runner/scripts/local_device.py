@@ -6,11 +6,9 @@ Subcommands:
   wda       - Manage persistent WebDriverAgent daemon (start / status / stop) with test-without-building cache.
   inspect   - Capture live UI tree XML, optional --compact filtered nodes (preserving unlabeled clickables), & PNG.
   page-map  - Manage local (app_id, app_build)-scoped selector cache (get / put / clear).
-  run-flow  - Run a single launch-v1 Maestro YAML flow with smart --no-reinstall-driver & 2nd-attempt repro.
-  run-suite - Batch-run a suite/directory reusing persistent WDA/driver state, writing manifest.json incrementally.
+  run-flow  - Run one launch-v1 native .ad or Maestro YAML flow with 2nd-attempt reproduction.
+  run-suite - Reuse one agent-device session per device, with automatic legacy YAML fallback.
 """
-
-from __future__ import annotations
 
 import argparse
 import base64
@@ -31,6 +29,7 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -47,6 +46,10 @@ from ios_probe import (
 )
 
 SKILL_ROOT = SCRIPT_DIR.parent
+# Use the same evidence checks as the offline renderer bundled with this plugin.
+sys.path.insert(0, str(SKILL_ROOT.parent / "app-test-report" / "scripts"))
+from build_report import MAX_MANIFEST_BYTES, MAX_SCREENSHOT_BYTES, atomic_write, identifier, png_details
+
 WDA_STATE_DIR = SKILL_ROOT / ".wda_state"
 WDA_DERIVED_ROOT = SKILL_ROOT / ".wda-derived-data"
 PAGE_MAP_PATH = SKILL_ROOT / ".page_map.json"
@@ -55,7 +58,27 @@ DEFAULT_WDA_IDLE_SECONDS = 1800
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
 SERVER_URL_RE = re.compile(r"ServerURLHere->(http://[^<\s]+)<-ServerURLEnd")
-CLEAR_STATE_RE = re.compile(r"clearState\s*:\s*true", re.I)
+CLEAR_STATE_RE = re.compile(
+    r"""(?:^|[{,])[ \t]*['"]?clearState['"]?\s*:\s*['"]?true\b|"""
+    r"""^[ \t]*-[ \t]+(?:\{[ \t]*)?['"]?clearState['"]?(?=[:\s]|$)|"""
+    r"""^[ \t]*(?:agent-device[ \t]+)?clearstate\b(?![ \t]*:)""",
+    re.I | re.M,
+)
+LEGACY_COMMAND_RE = re.compile(
+    r"""^[ \t]*-[ \t]+(?:\{[ \t]*)?['"]?(?:setAirplaneMode|toggleAirplaneMode|setOrientation|setDarkMode|"""
+    r"""toggleDarkMode|assertDarkMode|assertLightMode|setLocation|travel|addMedia|clearKeychain)['"]?"""
+    r"(?=[ \t]*(?:$|:|#))", re.M,
+)
+UNSUPPORTED_RE = re.compile(
+    r"unsupported[ _-](?:maestro[ _-])?(?:operation|command|field)|unknown[ _-]command|plugin[ _-]not[ _-]installed", re.I
+)
+ASSERTION_RE = re.compile(
+    r"assertion|assert(?:Not)?Visible|assertTrue|assert[ _-]failed|not[ _-]visible|element[ _-]not[ _-]found"
+    r"|wait[ _-]deadline[ _-]exceeded|wait timed out|maestro[ _-]test[ _-]failure|(?:not )?visible condition did not match",
+    re.I,
+)
+FLOW_SUFFIXES = {".ad", ".yaml", ".yml"}
+ENGINES = ("auto", "agent-device", "legacy")
 FOREGROUND_RE = re.compile(
     r"(?:topResumedActivity|mResumedActivity|mCurrentFocus)[^\n]*?\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)/"
 )
@@ -67,6 +90,16 @@ IGNORED_ANDROID_PKGS = {
 }
 STEP_RE = re.compile(r"- ([A-Za-z]+)(?::(?: (.+))?)?")
 FIELD_RE = re.compile(r" {2,8}([A-Za-z]+): (.+)")
+WDA_SELECTOR_FIELDS = {"id", "text", "index", "enabled", "selected", "focused", "checked"}
+WDA_STEP_FIELDS = {
+    "tapOn": WDA_SELECTOR_FIELDS | {"optional"},
+    "assertVisible": WDA_SELECTOR_FIELDS,
+    "assertNotVisible": WDA_SELECTOR_FIELDS,
+    "inputText": {"text"},
+    "launchApp": {"clearState"},
+    "hideKeyboard": set(),
+    "waitForAnimationToEnd": set(),
+}
 IOS_INTERACTIVE_TYPES = {
     "XCUIElementTypeButton", "XCUIElementTypeCell", "XCUIElementTypeTextField",
     "XCUIElementTypeSecureTextField", "XCUIElementTypeSearchField", "XCUIElementTypeSwitch",
@@ -113,7 +146,46 @@ def find_bin(name: str, extra: list[Path] | None = None) -> str | None:
     return None
 
 
-def discover_tools() -> dict[str, str | None]:
+def discover_agent_device_plugins() -> list[str]:
+    """Read the local plugin registry without starting Node during device discovery."""
+    state_dir = Path(
+        os.environ.get("AGENT_DEVICE_STATE_DIR")
+        or os.environ.get("AGENT_DEVICE_HOME")
+        or "~/.agent-device"
+    ).expanduser()
+    try:
+        data = json.loads((state_dir / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    return sorted(plugins) if isinstance(plugins, dict) else []
+
+
+def _find_agent_device() -> str | None:
+    binary = find_bin("agent-device", [
+        Path("/opt/homebrew/bin/agent-device"), Path("/usr/local/bin/agent-device"),
+        Path.home() / ".npm-global/bin/agent-device",
+    ])
+    if not binary:
+        return None
+    # find_bin resolves npm symlinks. Ignore known-old npm installs without
+    # invoking Node; standalone binaries and shims may not expose metadata.
+    for parent in Path(binary).parents:
+        if parent.name != "agent-device":
+            continue
+        try:
+            package = json.loads((parent / "package.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(package, dict) and package.get("name") == "agent-device":
+            version = re.match(r"^(\d+)\.(\d+)\.(\d+)", str(package.get("version", "")))
+            if version and tuple(map(int, version.groups())) < (0, 22, 8):
+                return None
+            break
+    return binary
+
+
+def discover_tools() -> dict[str, str | list[str] | None]:
     home = Path.home()
     sdk_roots = [
         Path(os.environ[k]).expanduser()
@@ -121,6 +193,8 @@ def discover_tools() -> dict[str, str | None]:
         if os.environ.get(k)
     ] + [home / "Library/Android/sdk", home / "Android/Sdk"]
     return {
+        "agent_device": _find_agent_device(),
+        "agent_device_plugins": discover_agent_device_plugins(),
         "adb": find_bin("adb", [r / "platform-tools/adb" for r in sdk_roots] + [Path("/opt/homebrew/bin/adb")]),
         "maestro": find_bin("maestro", [home / ".maestro/bin/maestro", Path("/opt/homebrew/bin/maestro")]),
         "xcrun": find_bin("xcrun", [Path("/usr/bin/xcrun")]),
@@ -880,14 +954,270 @@ def _restore_android_device_state(adb: str, serial: str) -> None:
     run_text([adb, "-s", serial, "shell", "settings", "put", "system", "user_rotation", "0"], timeout=3.0)
 
 
+def _flow_references(path: Path, text: str):
+    """Find static child scripts without treating runScript or arbitrary 'file' fields as flows."""
+    run_flow_indent = None
+    field_indent = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if path.suffix.lower() == ".ad":
+            match = re.fullmatch(r"include\s+(.+)", stripped)
+        else:
+            indent = len(line) - len(line.lstrip())
+            if run_flow_indent is not None and indent <= run_flow_indent:
+                run_flow_indent = None
+            match = re.fullmatch(r"""-\s+['"]?runFlow['"]?\s*:\s*(.*)""", stripped)
+            if match and (not match[1] or match[1].startswith("#")):
+                run_flow_indent = indent
+                field_indent = None
+                continue
+            if not match and run_flow_indent is not None:
+                if field_indent is None:
+                    field_indent = indent
+                if indent == field_indent:
+                    match = re.fullmatch(r"""['"]?file['"]?\s*:\s*(.+)""", stripped)
+        if match:
+            target = re.split(r"\s+#", match[1], maxsplit=1)[0].strip().strip("'\"")
+            if "$" in target or target.startswith(("{", "[", "*")):
+                raise ValueError(f"{path.name}: launch-v1 requires a static flow path or block commands")
+            yield (path.parent / target).resolve()
+
+
+def _resolve_engine(requested: str, flow_path: Path, flow_text: str, tools: dict, platform: str = "") -> str:
+    suffix = flow_path.suffix.lower()
+    if suffix not in FLOW_SUFFIXES:
+        raise ValueError(f"{flow_path.name}: expected an .ad, .yaml or .yml flow")
+    # Check static local includes as well as the selected file.
+    sources = {flow_path: flow_text}
+    pending = [flow_path]
+    while pending:
+        path = pending.pop()
+        if CLEAR_STATE_RE.search(sources[path]):
+            raise ValueError(f"{path.name}: launch-v1 forbids clearState; keep existing user login/data")
+        for child in _flow_references(path, sources[path]):
+            if child not in sources:
+                if child.suffix.lower() not in FLOW_SUFFIXES or not child.is_file():
+                    raise ValueError(f"{path.name}: launch-v1 cannot verify referenced flow {child.name}")
+                sources[child] = child.read_text(encoding="utf-8-sig")
+                pending.append(child)
+
+    native = suffix == ".ad"
+    if requested == "legacy":
+        if native:
+            raise ValueError(".ad requires agent-device + @agent-device/replay; use --engine auto or export YAML")
+        return "legacy"
+    if not native and requested == "auto":
+        # Empirical routing: on Android, Maestro (--no-reinstall-driver) is faster and supports full syntax
+        # including setAirplaneMode/setOrientation; use it when installed, else fall back to agent-device.
+        if platform == "android" and tools.get("maestro"):
+            return "legacy"
+        if any(LEGACY_COMMAND_RE.search(text) for text in sources.values()):
+            return "legacy"
+    plugin = "@agent-device/replay" if native else "@agent-device/maestro"
+    if tools.get("agent_device") and plugin in (tools.get("agent_device_plugins") or []):
+        return "agent-device"
+    if native or requested == "agent-device":
+        raise ValueError(
+            f"{suffix} requires agent-device >= 0.22.8 and {plugin}; "
+            f"run npm install -g agent-device and agent-device plugins add {plugin}"
+        )
+    return "legacy"
+
+
+def _agent_error(result: CmdOut) -> str:
+    """Both the process and the JSON envelope must indicate success."""
+    try:
+        response = json.loads(result.stdout.strip() or result.stderr)
+    except ValueError:
+        response = None
+    if isinstance(response, dict):
+        if result.code == 0 and response.get("success") is True:
+            return ""
+        error = response.get("error")
+        if isinstance(error, dict):
+            details = error.get("details")
+            fields = [error.get("code"), error.get("message")]
+            if isinstance(details, dict):
+                fields.append(details.get("reason"))
+                divergence = details.get("divergence")
+                if isinstance(divergence, dict):
+                    cause = divergence.get("cause")
+                    if isinstance(cause, dict):
+                        fields.extend([cause.get("code"), cause.get("message")])
+                    fields.append(divergence.get("kind"))
+                fields.append(details.get("hint"))
+            message = " ".join(str(value) for value in fields if value)
+            if message:
+                return message
+    return (result.stdout + "\n" + result.stderr).strip() or f"invalid agent-device response (exit {result.code})"
+
+
+def _encode_png(data: bytes) -> str:
+    if not data or len(data) > MAX_SCREENSHOT_BYTES:
+        raise ValueError("empty or oversized screenshot")
+    encoded = base64.b64encode(data).decode("ascii")
+    png_details(encoded, "screenshot")
+    return encoded
+
+
+def _extract_replay_state_dir(result: CmdOut) -> str:
+    """Extract temporary --state-dir reported by agent-device replay --keep-session."""
+    raw = (result.stdout or "") + "\n" + (result.stderr or "")
+    match = re.search(r"--state-dir\s+(\S+)", raw)
+    return match.group(1).strip("'\",.;)") if match else ""
+
+
+class _DeviceWorker:
+    """Own the lazy device resources for one shard (or one run-flow invocation)."""
+
+    def __init__(self, tools: dict, args: argparse.Namespace, serial: str):
+        self.tools = tools
+        self.args = args
+        self.serial = serial
+        self.session = ""
+        self.shared_wda: _LocalWdaClient | None = None
+        self.skip_reinstall: bool | None = None
+        self.engines_used: set[str] = set()
+
+    def _close_agent_session(self, session: str = "", state_dir: str = "") -> None:
+        target_session = session or self.session
+        if not target_session or not self.tools.get("agent_device"):
+            return
+        cmd = [self.tools["agent_device"], "close"]
+        if state_dir:
+            cmd.extend(["--state-dir", state_dir])
+        cmd.extend(["--session", target_session, "--json"])
+        result = run_text(cmd, timeout=20.0)
+        if error := _agent_error(result):
+            if "SESSION_NOT_FOUND" not in error:
+                print(f"agent-device close: {error[:500]}", file=sys.stderr)
+        if not session or session == self.session:
+            self.session = ""
+
+    def close(self) -> None:
+        self._close_agent_session()
+        if self.shared_wda is not None:
+            self.shared_wda.close()
+
+    def _screenshot(self, path: Path, *, session: str = "", state_dir: str = "") -> str:
+        # Never attribute a previous run's file to this attempt.
+        path.unlink(missing_ok=True)
+        cmd = [self.tools["agent_device"], "screenshot", str(path)]
+        if state_dir:
+            cmd.extend(["--state-dir", state_dir])
+        cmd.extend(["--session", session or self.session, "--json"])
+        result = run_text(cmd, timeout=20.0)
+        try:
+            if error := _agent_error(result):
+                raise RuntimeError(error)
+            with path.open("rb") as shot:
+                return _encode_png(shot.read(MAX_SCREENSHOT_BYTES + 1))
+        except (OSError, ValueError, RuntimeError):
+            if self.args.platform != "android":
+                raise
+            return _encode_png(capture_android_png(self.tools["adb"], self.serial, path))
+
+    def _retry_if_orphan_claim(self, binary: str, cmd: list[str], own_session: str, timeout: float) -> tuple[CmdOut, str]:
+        res = run_text(cmd, timeout=timeout)
+        error = _agent_error(res)
+        if error and "DEVICE_IN_USE" in error:
+            orphan = re.search(r'"(mobile-[0-9a-f]{32})"', error)
+            if orphan and orphan.group(1) != own_session:
+                run_text([binary, "close", "--session", orphan.group(1), "--json"], timeout=15.0)
+                res = run_text(cmd, timeout=timeout)
+                error = _agent_error(res)
+        return res, error
+
+    def agent_attempt(self, flow_path: Path, case_dir: Path, attempt: int) -> dict:
+        platform = self.args.platform
+        android = platform == "android"
+        if android and not self.tools.get("adb"):
+            raise RuntimeError("adb is required to restore Android device state")
+        self.engines_used.add("agent-device")
+        binary = self.tools["agent_device"]
+        device_flags = ["--platform", platform, "--serial" if android else "--udid", self.serial]
+        native_ad = flow_path.suffix.lower() == ".ad"
+        path = case_dir / f"attempt-{attempt}" / "agent-device.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        replay_state_dir = ""
+        active_session = ""
+        try:
+            if native_ad:
+                # Native .ad replay manages its own isolated replay daemon & open step;
+                # release any outer shared session first to avoid DEVICE_CLAIM_LIVE_OWNER self-conflict.
+                self._close_agent_session()
+                if android:
+                    run_text([self.tools["adb"], "-s", self.serial, "shell", "am", "force-stop", self.args.app_id], timeout=5.0)
+                active_session = f"mobile-{uuid4().hex}"
+                replay = [
+                    binary, "replay", str(flow_path), *device_flags,
+                    "--session", active_session, "--keep-session", "--timeout", "180000", "--json",
+                ]
+                replay_res, error = self._retry_if_orphan_claim(binary, replay, active_session, timeout=190.0)
+                replay_state_dir = _extract_replay_state_dir(replay_res)
+            else:
+                if not self.session:
+                    self.session = f"mobile-{uuid4().hex}"
+                active_session = self.session
+                target = [*device_flags, "--session", active_session]
+                launch = [binary, "open", self.args.app_id, *target, "--relaunch", "--no-snapshot", "--json"]
+                _, error = self._retry_if_orphan_claim(binary, launch, active_session, timeout=120.0)
+                if error:
+                    return {"status": "error", "log": f"agent-device open: {error[:4000]}", "screenshot": ""}
+                replay = [binary, "replay", str(flow_path), "--maestro", *target, "--timeout", "180000", "--json"]
+                replay_res = run_text(replay, timeout=190.0)
+                error = _agent_error(replay_res)
+                replay_state_dir = _extract_replay_state_dir(replay_res)
+
+            log = f"agent-device replay: {error[:4000] or 'passed'}"
+            png = ""
+            try:
+                png = self._screenshot(path, session=active_session, state_dir=replay_state_dir)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                log += f"\nscreenshot error: {str(exc)[:500]}"
+            status = "passed"
+            unsupported = False
+            if error:
+                unsupported = bool(UNSUPPORTED_RE.search(error)) and not error.upper().startswith("ASSERTION")
+                status = "failed" if not unsupported and ASSERTION_RE.search(error) else "error"
+            return {
+                "status": status, "log": log, "screenshot": png,
+                "screenshot_path": str(path) if png else "", "unsupported": unsupported,
+            }
+        finally:
+            if native_ad and active_session:
+                self._close_agent_session(active_session, state_dir=replay_state_dir)
+            if android:
+                _restore_android_device_state(self.tools["adb"], self.serial)
+
+    def legacy_attempt(self, path: Path, text: str, case_dir: Path, attempt: int) -> dict:
+        self._close_agent_session()
+        self.engines_used.add("legacy")
+        if self.args.platform == "android":
+            if self.skip_reinstall is None:
+                adb = self.tools.get("adb")
+                self.skip_reinstall = bool(adb and android_maestro_driver_ready(adb, self.serial))
+            return _run_android_attempt(self.tools, self.serial, self.args.app_id, path, case_dir, attempt,
+                                        skip_driver_reinstall=self.skip_reinstall)
+        if self.shared_wda is None:
+            client = _LocalWdaClient(self.tools, self.serial, self.args.app_id, wda_url=self.args.wda_url,
+                                     team_id=self.args.team_id, keep_daemon=True)
+            try:
+                client.connect()
+            except Exception:
+                client.close()
+                raise
+            self.shared_wda = client
+        return _run_ios_attempt(self.shared_wda, text, case_dir, attempt)
+
+
 def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path, out_dir: Path, attempt: int, *, skip_driver_reinstall: bool) -> dict:
     adb = tools["adb"]
     maestro = tools["maestro"]
     if not adb or not maestro:
         raise RuntimeError("adb and maestro are required for Android execution")
-    run_text([adb, "-s", serial, "shell", "am", "force-stop", app_id], timeout=5.0)
-    run_text([adb, "-s", serial, "shell", "monkey", "-p", app_id, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8.0)
-    time.sleep(1.2)
     art_dir = out_dir / f"attempt-{attempt}"
     art_dir.mkdir(parents=True, exist_ok=True)
     cmd = [maestro, "--udid", serial, "test", "--no-ansi", "--debug-output", str(art_dir)]
@@ -895,46 +1225,51 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
         cmd.append("--no-reinstall-driver")
     cmd.append(str(flow_path))
     try:
+        run_text([adb, "-s", serial, "shell", "am", "force-stop", app_id], timeout=5.0)
+        run_text([adb, "-s", serial, "shell", "monkey", "-p", app_id, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8.0)
+        time.sleep(1.2)
         res = run_text(cmd, timeout=180.0)
+        combined = (res.stdout + "\n" + res.stderr).strip()[-7000:]
         shot_path = art_dir / "screenshot.png"
         png_b64 = ""
         try:
-            png_bytes = capture_android_png(adb, serial, shot_path)
-            png_b64 = base64.b64encode(png_bytes).decode("ascii")
-        except Exception:
-            pass
+            png_b64 = _encode_png(capture_android_png(adb, serial, shot_path))
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            combined += f"\nscreenshot error: {str(exc)[:500]}"
     finally:
+        # Release Maestro's Android UiAutomation slot so subsequent agent-device cases do not contend
+        run_text([adb, "-s", serial, "shell", "am", "force-stop", "dev.mobile.maestro.test"], timeout=3.0)
+        run_text([adb, "-s", serial, "shell", "am", "force-stop", "dev.mobile.maestro"], timeout=3.0)
         _restore_android_device_state(adb, serial)
-    combined = (res.stdout + "\n" + res.stderr).strip()[-8000:]
     if res.code == 0:
         return {"status": "passed", "log": combined, "screenshot": png_b64, "screenshot_path": str(shot_path)}
     is_assert = any(k in combined.lower() for k in ("assertion", "not visible", "element not found", "failed"))
     return {"status": "failed" if is_assert else "error", "log": combined, "screenshot": png_b64, "screenshot_path": str(shot_path)}
 
 
-def _run_ios_attempt(tools: dict, serial: str, app_id: str, flow_text: str, out_dir: Path, attempt: int, wda_url: str, team_id: str, *, shared_wda: _LocalWdaClient | None = None) -> dict:
+def _run_ios_attempt(wda: _LocalWdaClient, flow_text: str, out_dir: Path, attempt: int) -> dict:
     art_dir = out_dir / f"attempt-{attempt}"
     art_dir.mkdir(parents=True, exist_ok=True)
-    wda = shared_wda or _LocalWdaClient(tools, serial, app_id, wda_url=wda_url, team_id=team_id, keep_daemon=True)
     logs = []
     status = "passed"
     png_b64 = ""
     shot_path = art_dir / "screenshot.png"
     try:
-        if shared_wda is None:
-            wda.connect()
         # Guard: always enforce launch-v1 retained-state restart between cases & attempts
         wda.relaunch()
-        body_lines = flow_text.split("---", 1)[1].splitlines() if "---" in flow_text else flow_text.splitlines()
+        parts = re.split(r"(?m)^---[ \t]*(?:#.*)?$", flow_text, maxsplit=1)
+        if len(parts) == 2 and re.search(r"(?m)^\s*onFlow(?:Start|Complete):", parts[0]):
+            raise ValueError("unsupported WDA flow hooks")
+        body_lines = [line.rstrip() for line in parts[-1].splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        if not body_lines:
+            raise ValueError("no executable WDA steps")
         i = 0
         while i < len(body_lines):
-            line = body_lines[i].rstrip()
+            line = body_lines[i]
             i += 1
-            if not line.strip() or line.strip().startswith("#"):
-                continue
             m = STEP_RE.fullmatch(line)
             if not m:
-                continue
+                raise ValueError(f"unsupported WDA syntax: {line[:100]}")
             cmd, raw = m.groups()
             fields: dict[str, str] = {}
             if raw is None and line.endswith(":"):
@@ -942,7 +1277,13 @@ def _run_ios_attempt(tools: dict, serial: str, app_id: str, flow_text: str, out_
                     fields[fm.group(1)] = fm.group(2).strip().strip("'\"")
                     i += 1
             elif raw is not None:
+                if raw.lstrip().startswith(("{", "[")):
+                    raise ValueError(f"unsupported WDA inline fields for {cmd}")
                 fields["text"] = raw.strip().strip("'\"")
+            if cmd not in WDA_STEP_FIELDS or set(fields) - WDA_STEP_FIELDS[cmd]:
+                raise ValueError(f"unsupported WDA command or field: {cmd} {sorted(fields)}")
+            if "clearState" in fields and fields["clearState"].lower() != "false":
+                raise ValueError("launch-v1 requires clearState: false")
             if cmd in {"tapOn", "assertVisible", "assertNotVisible"}:
                 index = int(fields.get("index", "0"))
                 expected = cmd != "assertNotVisible"
@@ -987,68 +1328,80 @@ def _run_ios_attempt(tools: dict, serial: str, app_id: str, flow_text: str, out_
                     wda._req("POST", f"/session/{wda.session_id}/wda/keyboard/dismiss", {})
                 except RuntimeError:
                     pass
+                logs.append("OK hideKeyboard")
             elif cmd == "waitForAnimationToEnd":
                 time.sleep(0.4)
+                logs.append("OK waitForAnimationToEnd")
+            else:
+                raise ValueError(f"missing WDA argument for {cmd}")
         try:
             raw_png = wda.screenshot()
             shot_path.write_bytes(raw_png)
-            png_b64 = base64.b64encode(raw_png).decode("ascii")
+            png_b64 = _encode_png(raw_png)
         except Exception as exc:
             logs.append(f"screenshot error: {exc}")
     except Exception as exc:
         status = "error"
         logs.append(f"iOS execution error: {exc}")
-    finally:
-        if shared_wda is None:
-            wda.close()
     return {"status": status, "log": "\n".join(logs), "screenshot": png_b64, "screenshot_path": str(shot_path)}
 
 
-def _execute_single_case(
-    tools: dict,
-    *,
-    platform: str,
-    serial: str,
-    app_id: str,
-    case_id: str,
-    title: str,
-    requirement_id: str,
-    flow_path: Path,
-    out_dir: Path,
-    repro: bool,
-    wda_url: str,
-    team_id: str,
-    skip_driver_reinstall: bool,
-    shared_wda: _LocalWdaClient | None = None,
-) -> tuple[dict, str]:
-    flow_text = flow_path.read_text(encoding="utf-8")
-    if CLEAR_STATE_RE.search(flow_text):
-        raise ValueError("launch-v1 forbids clearState: true; keep existing user login/data")
+@dataclass(frozen=True)
+class _Flow:
+    path: Path
+    text: str
+    engine: str
 
+    @classmethod
+    def load(cls, path: Path, requested: str, tools: dict, platform: str = ""):
+        path = path.expanduser().resolve()
+        text = path.read_text(encoding="utf-8-sig")
+        return cls(path, text, _resolve_engine(requested, path, text, tools, platform=platform))
+
+
+def _execute_single_case(
+    device: _DeviceWorker, *, case_id: str, title: str, requirement_id: str, flow: _Flow, out_dir: Path,
+) -> tuple[dict, str, str]:
+    if not identifier(case_id):
+        raise ValueError(f"invalid case ID: {case_id}")
     case_dir = out_dir / case_id
     case_dir.mkdir(parents=True, exist_ok=True)
+    engine = flow.engine
 
     def run_once(attempt: int) -> dict:
-        if platform == "android":
-            return _run_android_attempt(tools, serial, app_id, flow_path, case_dir, attempt, skip_driver_reinstall=skip_driver_reinstall)
-        return _run_ios_attempt(tools, serial, app_id, flow_text, case_dir, attempt, wda_url, team_id, shared_wda=shared_wda)
+        nonlocal engine
+        prefix = ""
+        try:
+            if engine == "agent-device":
+                result = device.agent_attempt(flow.path, case_dir, attempt)
+                if device.args.engine != "auto" or flow.path.suffix.lower() == ".ad" or not result.get("unsupported"):
+                    return result
+                # One capability fallback, not a reproduction. Any retry stays on legacy.
+                prefix = result["log"] + "\n[engine-fallback: agent-device -> legacy]\n"
+                engine = "legacy"
+            result = device.legacy_attempt(flow.path, flow.text, case_dir, attempt)
+            result["log"] = prefix + result["log"]
+            return result
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return {"status": "error", "log": f"{prefix}{engine} execution error: {exc}", "screenshot": ""}
 
     result = run_once(1)
-    if result["status"] == "failed" and repro:
+    if result["status"] == "failed" and device.args.repro:
         retry = run_once(2)
         reproduced = retry["status"] == "failed"
-        label = "confirmed_defect" if reproduced else "pending_confirmation"
-        repro_status = "reproduced" if reproduced else "not_reproduced"
         if reproduced and not result["screenshot"]:
             result["screenshot"] = retry["screenshot"]
-            result["screenshot_path"] = retry["screenshot_path"]
-        summary = f"[Attempt 1: failed] [Attempt 2: {retry['status']}] classification={label}"
+            result["screenshot_path"] = retry.get("screenshot_path", "")
+        summary = f"[Attempt 1: failed] [Attempt 2: {retry['status']}]"
         if result["screenshot"]:
-            result.update(defect_label=label, reproduction_status=repro_status, reproduction_attempts=2)
-        else:
-            result["status"] = "error"
-            summary += " (no attributable failure screenshot)"
-        result["log"] = (result["log"].rstrip() + "\n" + summary).strip()
+            label = "confirmed_defect" if reproduced else "pending_confirmation"
+            result.update(defect_label=label, reproduction_status="reproduced" if reproduced else "not_reproduced",
+                          reproduction_attempts=2)
+            summary += f" classification={label}"
+        result["log"] += f"\n{summary}\n{retry['log']}"
+    if result["status"] in ("passed", "failed") and not result["screenshot"]:
+        result["log"] += f"\nNo attributable {result['status']} screenshot"
+        result["status"] = "error"
 
     case_record: dict = {
         "id": case_id,
@@ -1056,7 +1409,7 @@ def _execute_single_case(
         "mode": "auto",
         "requirement_ids": [requirement_id],
         "status": result["status"],
-        "log": result["log"],
+        "log": f"[engine: {engine}] [device: {device.serial}]\n" + result["log"][:16000],
         "screenshot": result["screenshot"],
     }
     for key in ("defect_label", "reproduction_status", "reproduction_attempts"):
@@ -1065,39 +1418,28 @@ def _execute_single_case(
 
     record_path = case_dir / f"{case_id}_result.json"
     record_path.write_text(json.dumps(case_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return case_record, result.get("screenshot_path", "")
+    shot_path = result.get("screenshot_path", "") if result["screenshot"] else ""
+    return case_record, shot_path, engine
 
 
 def cmd_run_flow(args) -> int:
     tools = discover_tools()
-    flow_path = Path(args.flow).expanduser().resolve()
+    flow = _Flow.load(Path(args.flow), args.engine, tools, platform=args.platform)
     out_dir = Path(args.out).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    skip_reinstall = bool(args.platform == "android" and tools["adb"] and android_maestro_driver_ready(tools["adb"], args.serial))
+    device = _DeviceWorker(tools, args, args.serial)
     try:
-        case_record, shot_path = _execute_single_case(
-            tools,
-            platform=args.platform,
-            serial=args.serial,
-            app_id=args.app_id,
-            case_id=args.case_id,
-            title=args.title or args.case_id,
-            requirement_id=args.requirement_id,
-            flow_path=flow_path,
-            out_dir=out_dir,
-            repro=args.repro,
-            wda_url=args.wda_url or "",
-            team_id=args.team_id or "",
-            skip_driver_reinstall=skip_reinstall,
+        case_record, shot_path, engine = _execute_single_case(
+            device, case_id=args.case_id, title=args.title or args.case_id, requirement_id=args.requirement_id,
+            flow=flow, out_dir=out_dir,
         )
-    except ValueError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
-        return 2
+    finally:
+        device.close()
 
     summary = {k: v for k, v in case_record.items() if k != "screenshot"}
     summary["has_screenshot"] = bool(case_record["screenshot"])
     summary["screenshot_path"] = shot_path
-    summary["skip_driver_reinstall"] = skip_reinstall
+    summary["skip_driver_reinstall"] = bool(device.skip_reinstall)
+    summary["engine"] = engine
     print(json.dumps({"ok": True, "result": summary}, ensure_ascii=False, indent=2))
     return 0 if case_record["status"] == "passed" else 1
 
@@ -1131,7 +1473,10 @@ def _write_manifest(out_dir: Path, *, project_id: str, requirement_id: str, app_
         "cases": cases,
     }
     manifest_path = out_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    if len(payload.encode("utf-8")) > MAX_MANIFEST_BYTES:
+        raise ValueError("manifest exceeds the 12 MiB report limit; split this suite into smaller batches")
+    atomic_write(manifest_path, payload)
     return manifest_path
 
 
@@ -1143,17 +1488,23 @@ def cmd_run_suite(args) -> int:
     items: list[dict] = []
     if args.suite:
         raw = json.loads(Path(args.suite).expanduser().read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            raise ValueError("--suite expects a JSON array")
         for idx, entry in enumerate(raw):
+            if not isinstance(entry, dict) or not isinstance(entry.get("flow"), str):
+                raise ValueError(f"missing flow path at suite index {idx}")
             items.append({
                 "id": entry.get("id") or f"TC-{idx+1:03d}",
                 "title": entry.get("title") or entry.get("id") or f"TC-{idx+1:03d}",
-                "flow": Path(entry["flow"]).expanduser().resolve(),
+                "flow": Path(entry["flow"]),
                 "requirement_id": entry.get("requirement_id") or args.requirement_id,
             })
     elif args.flows_dir:
-        for idx, fpath in enumerate(sorted(Path(args.flows_dir).expanduser().glob("*.yaml"))):
-            cid = re.sub(r"[^A-Za-z0-9_-]", "-", fpath.stem)[:64] or f"TC-{idx+1:03d}"
-            items.append({"id": cid, "title": cid, "flow": fpath.resolve(), "requirement_id": args.requirement_id})
+        paths = Path(args.flows_dir).expanduser().iterdir()
+        flows = sorted(p for p in paths if p.suffix.lower() in FLOW_SUFFIXES and p.is_file())
+        for idx, fpath in enumerate(flows):
+            cid = re.sub(r"[^A-Za-z0-9_-]", "-", fpath.stem).lstrip("-_")[:64] or f"TC-{idx+1:03d}"
+            items.append({"id": cid, "title": cid, "flow": fpath, "requirement_id": args.requirement_id})
     else:
         print(json.dumps({"ok": False, "error": "provide --suite <suite.json> or --flows-dir <dir>"}), file=sys.stderr)
         return 2
@@ -1162,34 +1513,38 @@ def cmd_run_suite(args) -> int:
     if not serials:
         print(json.dumps({"ok": False, "error": "provide --serial or --serials"}), file=sys.stderr)
         return 2
+    if len(set(serials)) != len(serials):
+        raise ValueError("each device may appear only once in --serials")
+    if not 1 <= len(items) <= 32:
+        raise ValueError("a report requires 1 to 32 flows; split larger suites into batches")
+    if not all(identifier(v) for v in (args.project_id, args.requirement_id, args.app_id, *serials)):
+        raise ValueError("invalid project, requirement, app or device ID for the report")
+
+    # Preflight the entire shard set before starting a device or writing any evidence.
+    seen = set()
+    for item in items:
+        if not identifier(item["id"]) or item["id"] in seen:
+            raise ValueError(f"invalid or duplicate case ID: {item['id']}")
+        seen.add(item["id"])
+        title = item["title"]
+        if not isinstance(title, str) or not title.strip() or len(title) > 240 or not title.isprintable():
+            raise ValueError(f"invalid title for case {item['id']}")
+        if item["requirement_id"] != args.requirement_id:
+            raise ValueError("all cases must match the suite --requirement-id")
+        item["flow"] = _Flow.load(item["flow"], args.engine, tools, platform=args.platform)
 
     lock = threading.Lock()
     results_by_id: dict[str, dict] = {}
+    engines_used = set()
 
     def worker(worker_serial: str, shard: list[dict]):
-        skip_reinstall = bool(args.platform == "android" and tools["adb"] and android_maestro_driver_ready(tools["adb"], worker_serial))
-        shared_wda = None
-        if args.platform == "ios":
-            shared_wda = _LocalWdaClient(tools, worker_serial, args.app_id, wda_url=args.wda_url or "", team_id=args.team_id or "", keep_daemon=True)
-            shared_wda.connect()
+        device = _DeviceWorker(tools, args, worker_serial)
         try:
             for item in shard:
                 try:
-                    rec, _ = _execute_single_case(
-                        tools,
-                        platform=args.platform,
-                        serial=worker_serial,
-                        app_id=args.app_id,
-                        case_id=item["id"],
-                        title=item["title"],
-                        requirement_id=item["requirement_id"],
-                        flow_path=item["flow"],
-                        out_dir=out_dir,
-                        repro=args.repro,
-                        wda_url=args.wda_url or "",
-                        team_id=args.team_id or "",
-                        skip_driver_reinstall=skip_reinstall,
-                        shared_wda=shared_wda,
+                    rec, _, _ = _execute_single_case(
+                        device, case_id=item["id"], title=item["title"], requirement_id=item["requirement_id"],
+                        flow=item["flow"], out_dir=out_dir,
                     )
                 except Exception as exc:
                     rec = {
@@ -1202,6 +1557,7 @@ def cmd_run_suite(args) -> int:
                         "screenshot": "",
                     }
                 with lock:
+                    engines_used.update(device.engines_used)
                     results_by_id[item["id"]] = rec
                     ordered = [results_by_id[it["id"]] for it in items if it["id"] in results_by_id]
                     _write_manifest(
@@ -1213,8 +1569,7 @@ def cmd_run_suite(args) -> int:
                         cases=ordered,
                     )
         finally:
-            if shared_wda is not None:
-                shared_wda.close()
+            device.close()
 
     shards = [items[i::len(serials)] for i in range(len(serials))]
     if len(serials) == 1:
@@ -1246,6 +1601,7 @@ def cmd_run_suite(args) -> int:
         "ok": True,
         "manifest_path": str(manifest_path),
         "serials": serials,
+        "engines_used": sorted(engines_used),
         "summary": counts,
     }, ensure_ascii=False, indent=2))
     return 0 if counts["failed"] == 0 and counts["error"] == 0 else 1
@@ -1283,11 +1639,11 @@ def main() -> int:
     p_pm.add_argument("--page-key", default="")
     p_pm.add_argument("--entry", default="")
 
-    p_run = sub.add_parser("run-flow", help="Execute a single launch-v1 Maestro YAML flow with 2nd-attempt repro")
+    p_run = sub.add_parser("run-flow", help="Execute one launch-v1 .ad or Maestro YAML flow with reproduction")
     p_run.add_argument("--platform", choices=["android", "ios"], required=True)
     p_run.add_argument("--serial", required=True)
     p_run.add_argument("--app-id", required=True)
-    p_run.add_argument("--flow", required=True)
+    p_run.add_argument("--flow", required=True, help="Path to a .ad, .yaml or .yml flow")
     p_run.add_argument("--case-id", default="TC-001")
     p_run.add_argument("--title", default="")
     p_run.add_argument("--requirement-id", default="REQ-001")
@@ -1296,19 +1652,22 @@ def main() -> int:
     p_run.add_argument("--out", default="./artifacts/run")
     p_run.add_argument("--no-repro", dest="repro", action="store_false", default=True)
 
-    p_suite = sub.add_parser("run-suite", help="Batch-execute flows reusing persistent driver/WDA and writing manifest.json")
+    p_suite = sub.add_parser("run-suite", help="Batch-execute flows sharing one session per device and writing manifest.json")
     p_suite.add_argument("--platform", choices=["android", "ios"], required=True)
     p_suite.add_argument("--serial", default="")
     p_suite.add_argument("--serials", default="", help="Optional comma-separated serials (stateless or separate accounts ONLY)")
     p_suite.add_argument("--app-id", required=True)
     p_suite.add_argument("--suite", default="", help="Path to suite JSON array [{id, title, flow, requirement_id}]")
-    p_suite.add_argument("--flows-dir", default="", help="Directory of *.yaml flows")
+    p_suite.add_argument("--flows-dir", default="", help="Directory of *.ad, *.yaml and *.yml flows (sorted by name)")
     p_suite.add_argument("--project-id", default="local-project")
     p_suite.add_argument("--requirement-id", default="REQ-001")
     p_suite.add_argument("--wda-url", default="")
     p_suite.add_argument("--team-id", default="")
     p_suite.add_argument("--out", default="./artifacts/suite")
     p_suite.add_argument("--no-repro", dest="repro", action="store_false", default=True)
+    for command in (p_run, p_suite):
+        command.add_argument("--engine", choices=ENGINES, default="auto",
+                             help="auto (default): Android YAML prefers Maestro when installed (else agent-device); iOS YAML prefers agent-device with WDA fallback")
 
     args = parser.parse_args()
     if args.command == "devices":
@@ -1319,9 +1678,13 @@ def main() -> int:
         return cmd_inspect(args)
     if args.command == "page-map":
         return cmd_page_map(args)
-    if args.command == "run-flow":
-        return cmd_run_flow(args)
-    return cmd_run_suite(args)
+    try:
+        if args.command == "run-flow":
+            return cmd_run_flow(args)
+        return cmd_run_suite(args)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

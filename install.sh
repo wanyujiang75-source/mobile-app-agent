@@ -3,7 +3,7 @@ set -euo pipefail
 
 # One-click local installer for Mobile App Agent (Codex Plugin + Custom Agent + 5 Skills)
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 SKILLS_DIR="$CODEX_HOME/skills"
@@ -113,8 +113,23 @@ tomllib.loads(agent_path.read_text(encoding="utf-8"))
 PY
 
 echo "==> 5/5 自检脚本运行..."
-python3 "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" --help >/dev/null
-python3 "$SKILLS_DIR/app-test-runner/scripts/local_device.py" wda status >/dev/null
+python3 -B "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" --help >/dev/null
+python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" wda status >/dev/null
+python3 -B - "$SKILLS_DIR/app-test-runner/scripts" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from local_device import discover_tools
+
+tools = discover_tools()
+required = {"@agent-device/replay", "@agent-device/maestro"}
+if tools["agent_device"] and required.issubset(tools["agent_device_plugins"]):
+    print("已启用 agent-device 快速引擎（.ad + Maestro YAML），YAML 支持自动回退。")
+else:
+    print("agent-device 快速引擎未装齐，YAML 仍可使用 legacy。可选安装（Node.js 22.12+）：")
+    print("  npm install -g agent-device")
+    print("  agent-device plugins add @agent-device/replay @agent-device/maestro")
+PY
 
 echo ""
 echo "✅ Mobile App Agent (v$VERSION) 安装完成！"

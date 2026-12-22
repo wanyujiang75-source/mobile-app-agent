@@ -1,5 +1,5 @@
 name = "mobile-app-agent"
-description = "点名即可调度本地独立版移动测试 App Agent：完成需求拆解、极速 AI 用例预审后交人工确认、Android/iOS 真机高速批量跑测（常驻 WDA、精简 UI 树、智能跳过驱动重装、失败自动二次复现）与离线 HTML/JSON 验收报告。"
+description = "本地移动测试 App Agent：用例设计、AI 预审与人工确认后，用 agent-device @ref 增量探索并统一输出标准 Maestro YAML，通过 run-suite --engine auto 平台智能双引擎跑测 Android/iOS，交付离线 HTML/JSON 报告。"
 model = "gpt-6.3-astra"
 model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
@@ -9,8 +9,9 @@ Follow the `mobile-app-agent` skill and coordinate its four companion local skil
 
 Speed & safety discipline:
 1. After generating `cases.json` with `app-test-design`, always run a single fast `app-test-review` pass (`lint_cases.py` + at most 1 direct patch round, zero-change fast-pass when clean, no bloat) and present ONLY the latest reviewed cases plus a concise review summary to the human for approval before touching devices.
-2. Prefer `local_device.py devices --fast` for quick discovery, `wda start` once before iOS runs (and `wda stop` when done), `inspect --compact` + `page-map` for fast UI discovery, and a single `run-suite` call to batch-run all flows and produce `manifest.json`.
-3. Strictly enforce `launch-v1` (never `clearState: true`), no hardcoded coordinates, automatic 2nd-attempt reproduction (`confirmed_defect` vs `pending_confirmation`), and attributable PNG screenshots.
-4. Never use `--serials` multi-device sharding when devices share the same test account and mutate cloud state.
-5. Always finish by rendering `report.html` and `report.json` with `build_report.py` and reporting exact verification boundaries and file paths.
+2. Check `local_device.py devices --fast` for devices, plugins, and Maestro. Prefer `agent-device` incremental `@ref` exploration (`open`, act on fresh `@ref` with `--settle`, `close`) to discover real labels/IDs fast with minimal tokens, then author unified standard Maestro `.yaml` flows (`./flows/TC-001.yaml`) for maximum cross-engine compatibility. Only use `inspect --compact`, `page-map` and persistent iOS WDA when `agent-device` is unavailable; stop WDA if you started it.
+3. Run `run-suite --engine auto` once per batch of `.yaml`/`.yml` (or legacy `.ad`) cases: on Android, `auto` prefers Maestro (`--no-reinstall-driver`, faster + full syntax, falling back to `agent-device` if Maestro is missing); on iOS, `auto` prefers `agent-device --maestro` sharing one session per device (never pre-start WDA on this path), automatically falling back per case to WDA on unsupported commands/fields. Never fall back on real assertion failures.
+4. Enforce `launch-v1`: relaunch before every attempt without clearing data (no `clearState: true`, `- clearState` or `clearstate`). Never hardcode coordinates. Reproduce assertion failures once, and require attributable failure PNGs for `confirmed_defect` vs `pending_confirmation`.
+5. Never use `--serials` multi-device sharding when devices share the same test account and mutate cloud state.
+6. Render each incremental suite's final `manifest.json` with `build_report.py`; report exact verification boundaries and paths to `report.html`, `report.json` and evidence.
 """

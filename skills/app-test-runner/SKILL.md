@@ -1,56 +1,75 @@
 ---
 name: app-test-runner
-description: High-speed local Android and iOS real-device E2E testing skill for Codex. Supports concurrent device discovery, persistent iOS WDA daemon with test-without-building cache, compact UI tree inspection, per-build page map cache, smart --no-reinstall-driver, native iOS predicate selectors with XPath fallback, batch run-suite execution, and automatic 2nd-attempt defect reproduction.
+description: Android and iOS real-device E2E testing with agent-device @ref incremental exploration, unified Maestro YAML flows, platform-smart --engine auto routing (Android Maestro / iOS agent-device shared session + WDA fallback), and second-attempt defect reproduction.
 ---
 
 # 本地移动真机 E2E 执行（高速护栏版 · Android + iOS）
 
-通过本技能目录下的 `scripts/local_device.py` 直接控制本机 Android（USB/AVD）与 iOS 真机，内置全套提速与隔离护栏。
+在用户确认测试范围后，使用本技能的 `scripts/local_device.py` 驱动 Android（USB/AVD）与 iOS 真机。推荐使用 **「[agent-device](https://github.com/callstack/agent-device)（≥ 0.22.8）做极速 `@ref` 探索 + 统一输出标准 Maestro `.yaml` 脚本」** 的组合，兼顾低 Token 探索效率与全平台脚本通用性（同时向后兼容原生 `.ad` 脚本）。
 
-## 常用高速命令
+## 1. 选择设备和引擎
 
-### 1. 并发设备探测（支持 `--platform` / `--serial` / `--fast`）
+从本技能目录执行。下文的 `$SERIAL`、`$UDID`、`$APP_ID`、`$BUILD` 分别替换为实际设备号、iOS UDID、应用标识和构建号。
 ```bash
-# 极速查在线设备（< 2s，跳过全量 App 列表）
-python3 <本技能目录>/scripts/local_device.py devices --fast
-
-# 查指定平台/设备的完整已装 App 与构建号
-python3 <本技能目录>/scripts/local_device.py devices --platform ios --serial <UDID>
+RUNNER="$PWD/scripts/local_device.py"
+python3 "$RUNNER" devices --fast
+# 需要已装 App 与构建号时去掉 --fast
+python3 "$RUNNER" devices --platform ios --serial "$UDID"
 ```
 
-### 2. iOS 常驻 WDA 守护（单轮只启动 1 次，优先 `test-without-building`）
+查看 `tools.agent_device` 和 `tools.agent_device_plugins`。探测只读本地插件配置，不启动 Node。按需安装：`npm install -g agent-device`，再执行 `agent-device plugins add @agent-device/replay @agent-device/maestro`。
+
+## 2. 首选：用 `agent-device` `@ref` 极速探索，统一落盘标准 Maestro `.yaml`
+
+回到测试项目目录。直接调用 `agent-device` 时，Android 用 `--platform android --serial "$SERIAL"`，iOS 换成 `--platform ios --udid "$UDID"`：
+
 ```bash
-# 启动并常驻（自动复用匹配 Xcode+Team+Bundle 的 .xctestrun，缓存失效自动回退完整编译）
-python3 <本技能目录>/scripts/local_device.py wda start --serial <UDID>
-
-# 查看运行状态
-python3 <本技能目录>/scripts/local_device.py wda status
-
-# 测试结束务必停止，释放设备锁与电量（也支持 30 分钟空闲自动回收）
-python3 <本技能目录>/scripts/local_device.py wda stop --serial <UDID>
+mkdir -p ./flows
+# 1. 打开目标 App 并直接拿到精简 @ref 交互快照（通常仅数十节点，省 90%+ Token）
+agent-device open "$APP_ID" --platform android --serial "$SERIAL" --session explore-001
+# 2. 按快照中实际返回的 @ref 交互，用 --settle 读取增量 diff，必要时补 snapshot -i
+agent-device press @e3 --settle --session explore-001
+agent-device snapshot -i --session explore-001
+# 3. 探明真实文案/ID 后关闭会话，直接写出干净通用的标准 Maestro YAML（./flows/TC-001.yaml）
+agent-device close --session explore-001
 ```
 
-### 3. 精简 UI 树抓取（`--compact`）与页面地图缓存（`page-map`）
-```bash
-# 抓取完整 tree.xml + screenshot.png + 精简 compact_tree.json（保留所有可见文本/ID 及无文本可点击控件的 parent_text）
-python3 <本技能目录>/scripts/local_device.py inspect \
-  --platform <android|ios> --serial <ID> [--app-id <APP_ID>] --compact --out ./artifacts/inspect
+> 也可在探索时加 `--save-script` 并在 `close --save-script ./tmp/TC-001.ad` 后执行 `agent-device replay export ./tmp/TC-001.ad --out ./flows/TC-001.yaml` 导出为标准 `.yaml`（导出后精简断言，避免同目录同时放同名 `.ad` 与 `.yaml`）。无需维护 `page-map` 或预启动 WDA。
 
-# 读写按 (app_id, app_build) 隔离的本地选择器缓存（发新包自动失效）
-python3 <本技能目录>/scripts/local_device.py page-map get --app-id <APP_ID> --app-build <BUILD>
-python3 <本技能目录>/scripts/local_device.py page-map put --app-id <APP_ID> --app-build <BUILD> --page-key home --entry '{"anchor":"Home"}'
+## 3. 批量执行和平台智能路由（`--engine auto`）
+
+```bash
+python3 "$RUNNER" run-suite --engine auto --platform ios --serial "$UDID" \
+  --app-id "$APP_ID" --flows-dir ./flows --out ./artifacts/suite-01
+# 仅调试单条时使用 run-flow
+python3 "$RUNNER" run-flow --engine auto --platform android --serial "$SERIAL" \
+  --app-id "$APP_ID" --flow ./flows/TC-001.yaml --case-id TC-001
 ```
 
-### 4. 批量套件执行（推荐 `run-suite`，1 次调用跑完并增量产出 `manifest.json`）
+- 两条命令均支持 `--engine auto|agent-device|legacy`。本地 Python 命令在两个平台均用 `--serial`。套件按文件名排序发现 `.yaml`、`.yml`（及兼容的 `.ad`），也可改用 `--suite suite.json` 指定顺序；同一需求每批 1–32 条唯一用例 ID，增量写入 `manifest.json`。
+- **`auto` 平台智能路由（默认）**：
+  - **Android `.yaml`**：本机已装 Maestro 2.12.1 时默认直走 **`legacy`（Maestro + `--no-reinstall-driver`）**（实测批量回放更快，且原生支持 `setAirplaneMode` / `setOrientation` 等完整语法）；若未装 Maestro 则自动改走 `agent-device --maestro`。
+  - **iOS `.yaml`**：默认优先走 **`agent-device --maestro`**（单设备整轮共享 1 个常驻会话，无需预启动 WDA）；缺少插件、包含设备状态命令或回放遇不支持的语法时，自动单条回退 `legacy` WDA 并记 `[engine-fallback: agent-device -> legacy]`。真实断言失败不换引擎。
+  - **`.ad`（可选兼容）**：必须有 `agent-device` + `@agent-device/replay`，不自动回退。
+- **强制引擎**：显式传 `--engine agent-device` 可在 Android/iOS 均强制走 `agent-device`（不自动回退）；传 `--engine legacy` 强制走 Maestro / WDA。查看 `run-suite` 的 `engines_used` 或 `run-flow` 的 `result.engine` 确认实际路径。
+- **并发护栏**：仅对只读/无状态用例或不同账号的多台设备可传 `--serials id1,id2`；同账号写数据场景严禁并发分片。
+
+## 4. 仅 legacy：常驻 WDA、精简 UI 树和页面地图
+
+已确定用 legacy 探索 iOS 时，可先启动一次 WDA（优先用 `test-without-building` 复用缓存）。纯 agent-device 套件无需这一步。用 `page-map` 复用同一构建的选择器，仅在新页面或缓存失效时用 `inspect --compact`，必要时再读原始 `tree.xml`。
 ```bash
-python3 <本技能目录>/scripts/local_device.py run-suite \
-  --platform <android|ios> --serial <ID> --app-id <APP_ID> \
-  --flows-dir ./flows --out ./artifacts/suite-01
+python3 "$RUNNER" wda start --serial "$UDID"
+python3 "$RUNNER" wda status
+python3 "$RUNNER" page-map get --app-id "$APP_ID" --app-build "$BUILD"
+python3 "$RUNNER" inspect --platform ios --serial "$UDID" --app-id "$APP_ID" \
+  --compact --out ./artifacts/inspect
+python3 "$RUNNER" page-map put --app-id "$APP_ID" --app-build "$BUILD" \
+  --page-key home --entry '{"anchor":"Home"}'
+# 整轮测试完成后停止本轮启动的 WDA；Android 跳过所有 wda 命令
+python3 "$RUNNER" wda stop --serial "$UDID"
 ```
-- 单条调试仍可用 `run-flow`（向后兼容）。
-- **并发分片护栏**：仅对**只读/无状态用例**或**不同账号的多台设备**可传 `--serials id1,id2`；同账号写数据场景严禁并发分片。
 
 ## 必须遵守的测试质量红线
-1. **保留登录态（`launch-v1`）**：严禁在 YAML 中使用 `clearState: true`；每条用例与 Attempt 2 均强制重启 App 保持用例隔离，并在 Android 结束后自动恢复网络与竖屏。
-2. **禁止写死坐标/bounds**：优先使用真实 `id`、`text` 或 `childOf: { text: '^精确字面父锚点$' }`；iOS 引擎自动对可见简单定位走带 `visible == 1` 的原生 `predicate string`，遇复杂条件或报错自动回退 XPath。
-3. **失败自动二次复现定性**：默认开启 `--repro`，两次失败且有截图 → `confirmed_defect`（`reproduced`）；二次未复现 → `pending_confirmation`（`not_reproduced`）。
+1. **保留登录态（`launch-v1`）**：禁止 YAML 的 `clearState: true`、`- clearState` 或 `.ad` 的 `clearstate`。子流程用静态文件路径或块式 `commands:`，不要动态拼接路径。每条用例与第二次尝试前均重启 App，不清数据；Android 每次尝试后关闭飞行模式并恢复竖屏。
+2. **禁止写死坐标/bounds**：优先用真实控件的引用或稳定的 `id`、`text`。legacy iOS 对简单可见定位优先用原生 predicate，必要时回退 XPath。
+3. **断言失败默认复现一次**：两次失败 → `confirmed_defect`（`reproduced`）；第二次未复现 → `pending_confirmation`（`not_reproduced`）。必须有能归属到失败尝试的 PNG，不能拿第二次成功的截图证明第一次失败。
