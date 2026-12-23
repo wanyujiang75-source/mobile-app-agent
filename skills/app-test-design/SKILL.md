@@ -9,7 +9,7 @@ description: Local mobile test case design and contract validation for Codex. Us
 
 ## `cases.json` 数据契约
 
-`cases.json` 为 JSON 数组（1–32 条），每条包含以下严格字段（不允许额外字段）：
+`cases.json` 为 JSON 数组（1–100 条），每条包含以下严格字段（不允许额外字段）：
 
 | 字段 | 约束 |
 | --- | --- |

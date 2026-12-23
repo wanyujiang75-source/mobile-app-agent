@@ -48,7 +48,14 @@ from ios_probe import (
 SKILL_ROOT = SCRIPT_DIR.parent
 # Use the same evidence checks as the offline renderer bundled with this plugin.
 sys.path.insert(0, str(SKILL_ROOT.parent / "app-test-report" / "scripts"))
-from build_report import MAX_MANIFEST_BYTES, MAX_SCREENSHOT_BYTES, atomic_write, identifier, png_details
+from build_report import (
+    MAX_MANIFEST_BYTES,
+    MAX_REPORT_CASES,
+    MAX_SCREENSHOT_BYTES,
+    atomic_write,
+    identifier,
+    png_details,
+)
 
 WDA_STATE_DIR = SKILL_ROOT / ".wda_state"
 WDA_DERIVED_ROOT = SKILL_ROOT / ".wda-derived-data"
@@ -1475,7 +1482,9 @@ def _write_manifest(out_dir: Path, *, project_id: str, requirement_id: str, app_
     manifest_path = out_dir / "manifest.json"
     payload = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
     if len(payload.encode("utf-8")) > MAX_MANIFEST_BYTES:
-        raise ValueError("manifest exceeds the 12 MiB report limit; split this suite into smaller batches")
+        raise ValueError(
+            f"manifest exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB report limit; split this suite into smaller batches"
+        )
     atomic_write(manifest_path, payload)
     return manifest_path
 
@@ -1515,8 +1524,8 @@ def cmd_run_suite(args) -> int:
         return 2
     if len(set(serials)) != len(serials):
         raise ValueError("each device may appear only once in --serials")
-    if not 1 <= len(items) <= 32:
-        raise ValueError("a report requires 1 to 32 flows; split larger suites into batches")
+    if not 1 <= len(items) <= MAX_REPORT_CASES:
+        raise ValueError(f"a report requires 1 to {MAX_REPORT_CASES} flows; split larger suites into batches")
     if not all(identifier(v) for v in (args.project_id, args.requirement_id, args.app_id, *serials)):
         raise ValueError("invalid project, requirement, app or device ID for the report")
 

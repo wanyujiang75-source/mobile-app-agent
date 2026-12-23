@@ -26,7 +26,7 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
    - **首选**：用 `agent-device open` 拿到精简 `@ref` 快照（省 90%+ Token），按 `@ref --settle` 读取增量 diff 确认真实控件文案/ID，测完探索即 `agent-device close`，并**统一写出干净通用的标准 Maestro `.yaml`（`./flows/TC-001.yaml`）**（无需维护 `page-map`，禁止写死坐标）。
    - **无 `agent-device` 时**：走 `legacy` 探索（`page-map` + `inspect --compact`；仅 iOS legacy 探查需启动常驻 WDA，测完用 `wda stop` 释放）。
 4. **阶段四 · 批量跑测与自动二次复现（`run-suite --engine auto`）**：
-   - 同一需求的 `.yaml`/`.yml`（也兼容 `.ad`）放入同一目录或列入 `suite.json`，每批最多 32 个唯一用例 ID。每批只调用一次：
+   - 同一需求的 `.yaml`/`.yml`（也兼容 `.ad`）放入同一目录或列入 `suite.json`，每批最多 100 个唯一用例 ID。每批只调用一次：
      ```bash
      python3 "$SKILL_ROOT/../app-test-runner/scripts/local_device.py" run-suite --engine auto \
        --platform "$PLATFORM" --serial "$SERIAL" --app-id "$APP_ID" \

@@ -8,8 +8,8 @@ import re
 import sys
 
 
-MAX_JSON_BYTES = 256 * 1024
-MAX_CASES = 32
+MAX_JSON_BYTES = 1024 * 1024
+MAX_CASES = 100
 MAX_STEPS = 30
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z", re.ASCII)
 PRIORITIES = {"P0", "P1", "P2", "P3"}
@@ -36,7 +36,7 @@ def invalid_constant(_value):
 
 def decode_json(raw):
     if len(raw) > MAX_JSON_BYTES:
-        raise ContractError("case JSON exceeds 256 KiB")
+        raise ContractError(f"case JSON exceeds {MAX_JSON_BYTES // 1024} KiB")
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
     except json.JSONDecodeError as error:

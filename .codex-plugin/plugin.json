@@ -1,6 +1,6 @@
 {
   "name": "mobile-app-agent",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "本地移动测试插件：用例设计、AI 预审与人工确认、agent-device 增量探查、Android/iOS 双引擎批量跑测及离线 HTML/JSON 验收报告。",
   "author": {
     "name": "wanyujiang75-source"

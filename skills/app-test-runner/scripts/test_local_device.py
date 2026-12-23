@@ -428,5 +428,88 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn("defect_label", cases[0])
 
 
+class Tier2LimitContractTests(unittest.TestCase):
+    def test_tier2_limits_aligned_across_design_review_runner_and_report(self):
+        import importlib.util
+
+        skills_root = Path(__file__).resolve().parents[2]
+        def load_mod(name, rel):
+            spec = importlib.util.spec_from_file_location(name, skills_root / rel)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        design = load_mod("plugin_validate_cases", "app-test-design/scripts/validate_cases.py")
+        review = load_mod("plugin_lint_cases", "app-test-review/scripts/lint_cases.py")
+        report = load_mod("plugin_build_report", "app-test-report/scripts/build_report.py")
+
+        self.assertEqual(design.MAX_CASES, 100)
+        self.assertEqual(design.MAX_JSON_BYTES, 1024 * 1024)
+        self.assertEqual(review.MAX_RECOMMENDED_CASES, 80)
+        self.assertEqual(review.MAX_HARD_CASES, 100)
+        self.assertEqual(report.MAX_REPORT_CASES, 100)
+        self.assertEqual(report.MAX_MANIFEST_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(device.MAX_REPORT_CASES, 100)
+        self.assertEqual(device.MAX_MANIFEST_BYTES, 64 * 1024 * 1024)
+
+        sample = [
+            {
+                "id": f"TC-{i:03d}",
+                "title": f"检查列表项 {i}",
+                "priority": "P1",
+                "mode": "auto",
+                "requirement_ids": ["REQ-001"],
+                "steps": [{"action": f"点击入口 {i}", "expected": f"展示页面 {i} 标题"}],
+            }
+            for i in range(1, 102)
+        ]
+        self.assertEqual(len(design.validate_cases(sample[:100], ["REQ-001"])), 100)
+        with self.assertRaisesRegex(design.ContractError, "1 to 100"):
+            design.validate_cases(sample, ["REQ-001"])
+
+        lint_80 = review.lint_cases(sample[:80], ["REQ-001"])
+        self.assertEqual(lint_80["high_count"], 0)
+        self.assertFalse(any(f["code"] == "bloat_risk" for f in lint_80["findings"]))
+        lint_81 = review.lint_cases(sample[:81], ["REQ-001"])
+        self.assertEqual(lint_81["high_count"], 0)
+        self.assertTrue(any(f["code"] == "bloat_risk" for f in lint_81["findings"]))
+        lint_101 = review.lint_cases(sample, ["REQ-001"])
+        self.assertGreater(lint_101["high_count"], 0)
+        self.assertTrue(any(f["code"] == "exceeds_contract_limit" for f in lint_101["findings"]))
+
+        manifest_base = {
+            "project_id": "proj-1",
+            "task_id": "task-1",
+            "requirement_id": "REQ-001",
+            "case_revision": "rev-1",
+            "run_id": "run-1",
+            "version_id": "ver-1",
+            "digest": "a" * 64,
+            "selection_digest": "b" * 64,
+            "app_id": "com.example.app",
+            "environment_revision": "launch-v1",
+            "serial": "emulator-5554",
+            "run_status": "passed",
+        }
+        png_b64 = base64.b64encode(PNG).decode("ascii")
+        report_cases = [
+            {
+                "id": f"TC-{i:03d}",
+                "title": f"Case {i}",
+                "mode": "auto",
+                "requirement_ids": ["REQ-001"],
+                "status": "passed",
+                "log": "ok",
+                "screenshot": png_b64,
+            }
+            for i in range(1, 102)
+        ]
+        built = report.build_report({**manifest_base, "cases": report_cases[:100]})
+        self.assertEqual(built["metrics"]["total"], 100)
+        self.assertTrue(built["complete"])
+        with self.assertRaisesRegex(report.ContractError, "1 to 100"):
+            report.build_report({**manifest_base, "cases": report_cases})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # One-click local installer for Mobile App Agent (Codex Plugin + Custom Agent + 5 Skills)
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 SKILLS_DIR="$CODEX_HOME/skills"

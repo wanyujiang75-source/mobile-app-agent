@@ -73,7 +73,8 @@ EXCEPTION_COVERAGE_HINTS = re.compile(
     re.IGNORECASE,
 )
 
-MAX_RECOMMENDED_CASES = 24
+MAX_RECOMMENDED_CASES = 80
+MAX_HARD_CASES = 100
 
 
 def _tokenize(text: str) -> set[str]:
@@ -261,12 +262,12 @@ def lint_cases(cases: Any, requirement_ids: list[str] | None = None) -> dict[str
         })
 
     # 8. Bloat guard
-    if len(cases) > 32:
+    if len(cases) > MAX_HARD_CASES:
         findings.append({
             "severity": "high",
             "code": "exceeds_contract_limit",
             "case_id": "*",
-            "message": f"用例总数 {len(cases)} 超过契约上限 32 条，必须精简合并",
+            "message": f"用例总数 {len(cases)} 超过契约上限 {MAX_HARD_CASES} 条，必须精简合并",
         })
     elif len(cases) > MAX_RECOMMENDED_CASES:
         findings.append({

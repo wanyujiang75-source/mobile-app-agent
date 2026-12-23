@@ -46,7 +46,7 @@ python3 "$RUNNER" run-flow --engine auto --platform android --serial "$SERIAL" \
   --app-id "$APP_ID" --flow ./flows/TC-001.yaml --case-id TC-001
 ```
 
-- 两条命令均支持 `--engine auto|agent-device|legacy`。本地 Python 命令在两个平台均用 `--serial`。套件按文件名排序发现 `.yaml`、`.yml`（及兼容的 `.ad`），也可改用 `--suite suite.json` 指定顺序；同一需求每批 1–32 条唯一用例 ID，增量写入 `manifest.json`。
+- 两条命令均支持 `--engine auto|agent-device|legacy`。本地 Python 命令在两个平台均用 `--serial`。套件按文件名排序发现 `.yaml`、`.yml`（及兼容的 `.ad`），也可改用 `--suite suite.json` 指定顺序；同一需求每批 1–100 条唯一用例 ID，增量写入 `manifest.json`。
 - **`auto` 平台智能路由（默认）**：
   - **Android `.yaml`**：本机已装 Maestro 2.12.1 时默认直走 **`legacy`（Maestro + `--no-reinstall-driver`）**（实测批量回放更快，且原生支持 `setAirplaneMode` / `setOrientation` 等完整语法）；若未装 Maestro 则自动改走 `agent-device --maestro`。
   - **iOS `.yaml`**：默认优先走 **`agent-device --maestro`**（单设备整轮共享 1 个常驻会话，无需预启动 WDA）；缺少插件、包含设备状态命令或回放遇不支持的语法时，自动单条回退 `legacy` WDA 并记 `[engine-fallback: agent-device -> legacy]`。真实断言失败不换引擎。

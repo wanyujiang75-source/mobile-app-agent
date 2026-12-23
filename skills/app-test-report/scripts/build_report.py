@@ -17,7 +17,8 @@ import tempfile
 import zlib
 
 
-MAX_MANIFEST_BYTES = 12 * 1024 * 1024
+MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+MAX_REPORT_CASES = 100
 MAX_LOG_BYTES = 64 * 1024
 MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", re.ASCII)
@@ -184,8 +185,8 @@ def build_report(manifest):
         if not valid:
             raise ContractError(f"manifest.{key} has an invalid value")
     source = manifest["cases"]
-    if not isinstance(source, list) or not 1 <= len(source) <= 32:
-        raise ContractError("manifest.cases must contain 1 to 32 cases")
+    if not isinstance(source, list) or not 1 <= len(source) <= MAX_REPORT_CASES:
+        raise ContractError(f"manifest.cases must contain 1 to {MAX_REPORT_CASES} cases")
     cases = [case_result(case, manifest, f"cases[{index}]") for index, case in enumerate(source)]
     if len({case["id"] for case in cases}) != len(cases):
         raise ContractError("manifest.cases contains duplicate case IDs")
@@ -271,7 +272,7 @@ def main():
         with args.manifest.open("rb") as file:
             raw = file.read(MAX_MANIFEST_BYTES + 1)
         if len(raw) > MAX_MANIFEST_BYTES:
-            raise ContractError("manifest exceeds 12 MiB")
+            raise ContractError(f"manifest exceeds {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB")
         report = build_report(json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object))
         output_dir.mkdir(parents=True, exist_ok=True)
         payload = {**report, "cases": [{name: value for name, value in case.items() if name != "screenshot"}
