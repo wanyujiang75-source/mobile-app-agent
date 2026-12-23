@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import call, patch
 
+import approval_contract
 import local_device as device
 
 
@@ -139,6 +140,9 @@ class ExecutionTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=HERE)))
         self.flows, self.out = self.root / "flows", self.root / "out"
         self.flows.mkdir()
+        self.cases_path = self.root / "cases.json"
+        self.review_path = self.root / "review-manifest.json"
+        self.approval_path = self.root / "approval.json"
         tools = {"agent_device": "agent-device", "agent_device_plugins": PLUGINS, "adb": "adb", "maestro": "maestro"}
         self.enterContext(patch.object(device, "discover_tools", return_value=tools))
         self.enterContext(patch.object(device.time, "sleep"))
@@ -150,6 +154,51 @@ class ExecutionTests(unittest.TestCase):
         self.run = self.enterContext(patch.object(device, "run_text", side_effect=self.simulate))
         self.replays = []
         self.shots = []
+
+    def _build_approval(self, flow_map: dict[str, Path]) -> Path:
+        cases = [
+            {
+                "id": cid,
+                "title": f"Case {cid}",
+                "priority": "P1",
+                "mode": "auto",
+                "requirement_ids": ["REQ-001"],
+                "steps": [{"action": "打开首页", "expected": "显示首页标题"}],
+            }
+            for cid in flow_map
+        ]
+        self.cases_path.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
+        cases_digest = approval_contract.compute_file_digest(self.cases_path, "cases.json")
+        review = {
+            "schema": approval_contract.REVIEW_MANIFEST_SCHEMA,
+            "cases_digest": cases_digest,
+            "policy_version": "execution-policy-v1",
+            "global_blockers": [],
+            "items": [
+                {
+                    "case_id": cid,
+                    "title": f"Case {cid}",
+                    "priority": "P1",
+                    "mode": "auto",
+                    "route": "suite",
+                    "readiness": "ready",
+                    "preconditions": [],
+                    "blockers": [],
+                }
+                for cid in flow_map
+            ],
+        }
+        self.review_path.write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
+        receipt = approval_contract.create_approval_receipt(
+            cases_path=self.cases_path,
+            review_path=self.review_path,
+            selected_case_ids=list(flow_map.keys()),
+            approved_by="unit-tester",
+            allowed_routes=["flow", "suite"],
+            flow_map=flow_map,
+        )
+        self.approval_path.write_text(json.dumps(receipt, ensure_ascii=False), encoding="utf-8")
+        return self.approval_path
 
     def simulate(self, args, timeout=15):
         if args[0] == "maestro":
@@ -176,7 +225,18 @@ class ExecutionTests(unittest.TestCase):
         return str(path)
 
     def execute(self, *args, platform="ios", expected=0):
-        return cli(*args, "--platform", platform, "--serial", "D1", "--app-id", "com.example",
+        fmap: dict[str, Path] = {}
+        if args and args[0] == "run-flow" and "--flow" in args:
+            flow_path = Path(args[args.index("--flow") + 1])
+            cid = args[args.index("--case-id") + 1] if "--case-id" in args else "TC-001"
+            fmap[cid] = flow_path
+        elif args and args[0] == "run-suite" and "--flows-dir" in args:
+            fdir = Path(args[args.index("--flows-dir") + 1])
+            for fpath in sorted(p for p in fdir.iterdir() if p.suffix.lower() in device.FLOW_SUFFIXES and p.is_file()):
+                fmap[fpath.stem] = fpath
+        if fmap:
+            self._build_approval(fmap)
+        return cli(*args, "--approval", str(self.approval_path), "--platform", platform, "--serial", "D1", "--app-id", "com.example",
                    "--out", str(self.out), expected=expected)
 
     def suite(self, *args, expected=0):
@@ -238,9 +298,12 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(Path(shot[2]).read_bytes(), PNG)
 
     def test_workers_do_not_share_sessions_across_devices(self):
+        fmap = {}
         for name in ("A.yaml", "B.yaml", "C.yaml", "D.yaml"):
-            self.flow(name)
-        cli("run-suite", "--flows-dir", str(self.flows), "--platform", "ios", "--serials", "D1,D2",
+            p = Path(self.flow(name))
+            fmap[p.stem] = p
+        self._build_approval(fmap)
+        cli("run-suite", "--approval", str(self.approval_path), "--flows-dir", str(self.flows), "--platform", "ios", "--serials", "D1,D2",
             "--app-id", "com.example", "--out", str(self.out))
         sessions = {}
         for cmd in self.commands():

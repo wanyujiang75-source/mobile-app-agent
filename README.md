@@ -1,4 +1,4 @@
-# Mobile App Agent v1.2.1（Codex 本地独立版）
+# Mobile App Agent v1.3.0（Codex 本地独立版）
 
 面向 OpenAI Codex（桌面端 & CLI）的本地移动端测试插件与技能套件，**无需部署线上平台**即可在本地完成：
 1. **需求拆解与契约校验**（`app-test-design`）：输出结构化 `cases.json` 并用 `validate_cases.py` 校验；
@@ -22,10 +22,10 @@ cd mobile-app-agent
 bash install.sh
 ```
 
-若收到离线压缩包 `mobile-app-agent-v1.2.1.tar.gz`：
+若收到离线压缩包 `mobile-app-agent-v1.3.0.tar.gz`：
 
 ```bash
-tar -xzf mobile-app-agent-v1.2.1.tar.gz
+tar -xzf mobile-app-agent-v1.3.0.tar.gz
 cd mobile-app-agent
 bash install.sh
 ```
@@ -111,4 +111,4 @@ python3 ~/.codex/skills/app-test-report/scripts/build_report.py ./artifacts/suit
 
 直接调用 agent-device 时，iOS 用 `--platform ios --udid "$UDID"`；Python 执行器则用 `--platform ios --serial "$UDID"`。仅 legacy iOS 需要 WDA。录制、导出 YAML 和 legacy 探查示例见 [app-test-runner](skills/app-test-runner/SKILL.md)。
 
-每份报告限同一需求下 1–100 个唯一用例 ID，单张 PNG 不超过 2 MiB，含截图的清单不超过 64 MiB。截图较大时请分批执行；不要把同名的录制文件和导出的 YAML 放在同一套件目录。禁止清除应用数据；同账号写入场景禁止用 `--serials` 并发。
+每份报告限同一需求下 1–100 个唯一用例 ID，单张 PNG 不超过 2 MiB，含截图的清单不超过 64 MiB。截图较大时请分批执行；不要把同名的录制文件和导出的 YAML 放在同一套件目录。禁止清除应用数据；同账号写入场景禁止用 `--serials` 并发。所有正式执行入口（`run-flow` / `run-suite` / `run-scenario`）均强制校验 `--approval` 人工确认凭证（配合 `lint_cases.py --emit-review-manifest` 三类阻塞分流，未勾选用例与未确认前置/阻塞项直接拒跑；本地同权沙箱下属于插件入口级防误跑门禁）。跨端多手机多账号交易请使用 `local_device.py run-scenario`（已通过 4 形态 16 方向契约/模拟与多进程锁验证，真实业务交易与四形态跨阶段保活需结合目标测试 App 实机联调）。

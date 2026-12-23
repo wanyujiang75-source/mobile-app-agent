@@ -17,8 +17,9 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
 
 1. **阶段一 · 用例生成 + 极速 AI 预审 + 人工终审（`$app-test-design` → `$app-test-review`）**：
    - 先按 PRD/需求生成初版 `cases.json` 并运行 `validate_cases.py`；
-   - **立即执行 `$app-test-review` 极速单轮 AI 预审**：先用 `lint_cases.py`（< 0.1s）扫出模糊断言、假 `auto`/假 `manual`、画板噪声/删除线、重复用例与破坏性顺序风险，再对照 PRD 做**最多 1 轮**原地修订（零硬伤直接放行，严格防膨胀）并双校验复检；
-   - **只将最新修订版用例清单 + 3–6 行精简「AI 预审摘要」交给人工审核确认**（不展示被淘汰的初版）；待用户确认范围后进入阶段二（若用户已明确授权免确认直跑，仍先完成 AI 预审再推进）。
+   - **立即执行 `$app-test-review` 极速单轮 AI 预审**：先用 `lint_cases.py --emit-review-manifest review-manifest.json`（< 0.1s）扫出模糊断言、执行阻塞硬伤、隐式前置数据依赖、画板噪声/删除线、重复用例与破坏性顺序风险，再对照 PRD 做**最多 1 轮**原地修订（零硬伤直接放行，严格防膨胀）并双校验复检；
+   - **强制暂停交人工终审（严禁免确认直跑）**：只将最新修订版用例按 **「🟢 第一组：可直接自动跑 / 🟡 第二组：需确认前置账号与测试数据 / 🔴 第三组：执行阻塞需调整方式」** 三组表格 + 3–6 行精简预审摘要交给人工审核、增删改与勾选；
+   - **生成人工确认凭证**：仅在用户明确回复确认具体用例 ID 与前置条件后，用 `approval_contract.py create` 生成绑定 `cases_digest` 与 `review_digest` 的 `approval.json`，**所有正式执行入口（`run-flow` / `run-suite` / `run-scenario`）均强制校验 `--approval`，未勾选或含未确认前置/阻塞项的用例一律拒跑**。
 2. **阶段二 · 选择设备与引擎（`$app-test-runner`）**：
    - 运行 `python3 "$SKILL_ROOT/../app-test-runner/scripts/local_device.py" devices --fast`，选定平台 `PLATFORM`（android 或 ios）、设备号 `SERIAL`（iOS 用 UDID）和应用标识 `APP_ID`。需要已装应用列表时去掉 `--fast`。
    - 查看 `tools.agent_device`、`tools.agent_device_plugins` 与 `tools.maestro`。不要为走 `agent-device` 的 iOS 套件预启动 WDA。
@@ -29,14 +30,24 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
    - 同一需求的 `.yaml`/`.yml`（也兼容 `.ad`）放入同一目录或列入 `suite.json`，每批最多 100 个唯一用例 ID。每批只调用一次：
      ```bash
      python3 "$SKILL_ROOT/../app-test-runner/scripts/local_device.py" run-suite --engine auto \
+       --approval ./approval.json --cases ./cases.json \
        --platform "$PLATFORM" --serial "$SERIAL" --app-id "$APP_ID" \
        --flows-dir ./flows --out ./artifacts/suite-01
      ```
    - **`auto` 平台智能路由**：Android `.yaml` 已装 Maestro 时直走更快的 Maestro 2.12.1（含 `--no-reinstall-driver` 与全语法支持），缺 Maestro 时走 `agent-device --maestro`；iOS `.yaml` 优先走 `agent-device --maestro`（单设备共享 1 个常驻会话），超子集命令或缺失插件自动回退 `legacy` WDA。
    - 遵守 `launch-v1`：每条及复现前重启 App，严禁清除数据。断言失败在原引擎自动复现一次，依据失败现场 PNG 区分 `confirmed_defect` 与 `pending_confirmation`。审核增量写入的 `manifest.json`，不把执行错误算成产品缺陷。
    - **并发护栏**：`--serials id1,id2` 分片并发仅限**只读/无状态用例**或**不同测试账号设备**，同账号写数据场景严禁开启。
+   - **跨端多手机交易联动（v1.3.0 `run-scenario`）**：当用例涉及 A 设备账号发起交易、B 设备账号接受交易（支持 Android 真机/模拟器与 iOS 真机/模拟器任意 16 种有序组合）时，**严禁使用 `run-suite --serials` 拼接**，改用：
+     ```bash
+     python3 "$SKILL_ROOT/../app-test-runner/scripts/local_device.py" run-scenario \
+       --approval ./approval.json --cases ./cases.json \
+       --scenario ./scenarios/SC-001/scenario.json \
+       --bindings ~/.config/mobile-app-agent/bindings.local.json \
+       --out ./artifacts/SC-001
+     ```
+     遵守 `scenario-launch-v1`：预登录账号四态精确核验（`bindings.local.json` 须 `chmod 600` 放仓库外且严禁存明文密码）、每角色仅冷启一次、Stage 间保活不重杀、`write_once` 全局 SQLite 持久化防重（写后禁止重试/引擎回退）、v1.3.0 实跑仅放行站内非商店支付交易（`payment_policy.mode: "none"`，`ios_iap_sandbox` 实跑默认关闭）。
 5. **阶段五 · 离线报告（`$app-test-report`）**：
-   - 直接用 `run-suite` 产出的 `manifest.json` 渲染交付件：
+   - 直接用 `run-suite` 产出的 `manifest.json` 或 `run-scenario` 产出的 `scenario-manifest.json`（`schema: scenario-report-v1`）渲染交付件：
      ```bash
      python3 "$SKILL_ROOT/../app-test-report/scripts/build_report.py" ./artifacts/suite-01/manifest.json --output-dir ./qa-report
      ```

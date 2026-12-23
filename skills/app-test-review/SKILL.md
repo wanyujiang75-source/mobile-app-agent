@@ -29,9 +29,10 @@ description: Fast 1-pass AI pre-review and quality lint for mobile test cases (c
 3. **断言可观测性（提升真机一次通过率）**
    - 把“显示正常 / 页面正常 / 体验流畅 / 符合预期”改写成设备可直接断言的具体文本、控件状态、角标数值或页面跳转结果；
    - 显式标出隐式前置条件（如账号登录态、会员等级、VPN、已有测试数据）。
-4. **`auto` / `manual` 精准分流**
-   - **拦截假 `auto`**：真实商店扣费/内购、短信/邮箱验证码、生物识别、多端/双机联动、埋点/后端日志校验、纯视觉动效，一律改为 `manual` 并写明原因，避免真机卡死；
-   - **捞回假 `manual`**：杀进程冷启（`stopApp`+`launchApp`）、断网切飞行模式、长页滚动、横竖屏切换均由 `$app-test-runner` 原生支持，应优先标为 `auto`。
+4. **`auto` / `manual` 精准分流与三类执行就绪分级**
+   - **🔴 硬阻断（`blocked`，`high` 级）**：真实商店/第三方支付扣费、验证码/生物识别、真实相机拍摄外部实物、桌面 Widget/锁屏组件、系统通知栏 Push 回调、第三方外部授权登录/分享、真实蓝牙/定位硬件、不可逆销户/切生产环境、埋点/数据库校验、纯视觉动效，以及未关联通过校验的 `scenario.json` 的多端/双机联动——一律改 `manual` 或绑定合规 `run-scenario`（`lint_cases.py --scenario <scenario.json>` 仅在 `case_id` 与 `requirement_id` 均匹配时豁免 `multi_device`，且继续检查支付等全部其他规则）；
+   - **🟡 前置条件待确认（`needs_confirmation`，`warning` + `execution_ready: false`）**：取消待支付订单、申请退款、使用 VIP 权益、编辑/删除已有草稿或历史数据、重复领取每日奖励、从系统相册选图、查看已绑定第三方账号——保留 `auto`，但必须交人工确认测试账号/前置数据已就绪后才能执行；
+   - **🟢 捞回假 `manual`（`ready`）**：杀进程冷启（`stopApp`+`launchApp`）、断网切飞行模式、长页滚动、横竖屏切换均由 `$app-test-runner` 原生支持，应优先标为 `auto`。
 5. **去重与防状态污染排序**
    - 合并高度重合的用例；
    - 破坏性/改态 `auto` 用例（如退出登录、注销、删号、清缓存、切环境）统一移至 `auto` 序列末尾或标明需独立账号，防止 `launch-v1` 保留状态污染后续用例。
@@ -39,16 +40,22 @@ description: Fast 1-pass AI pre-review and quality lint for mobile test cases (c
 ## 执行命令
 
 ```bash
-# 1. 一键静态质检（0.05s）
-python3 <本技能目录>/scripts/lint_cases.py cases.json --requirement-id REQ-001
+# 1. 一键静态质检并生成三类分流清单（0.05s）
+python3 <本技能目录>/scripts/lint_cases.py cases.json --requirement-id REQ-001 \
+  --emit-review-manifest review-manifest.json
 
-# 2. 按需原地修订 cases.json 后，一条命令完成契约 + 质量双复检
+# 2. 按需原地修订 cases.json 后，一条命令完成契约 + 质量双复检并刷新 review-manifest.json
 python3 <app-test-design>/scripts/validate_cases.py cases.json --requirement-id REQ-001 \
-  && python3 <本技能目录>/scripts/lint_cases.py cases.json --requirement-id REQ-001 --strict
+  && python3 <本技能目录>/scripts/lint_cases.py cases.json --requirement-id REQ-001 \
+     --emit-review-manifest review-manifest.json --strict
 ```
 
-## 交付给人工终审的呈现规范
+## 交付给人工终审的呈现规范（严禁跳过暂停）
 
 - **只呈现最新定稿版用例清单**（不重复贴初版，降低人工审阅成本）；
-- 顶部附 **3–6 行精简「AI 预审摘要」**（例如：修正 X 处模糊断言、将 TC-008 支付校验调为 `manual`、补齐 1 条断网重试 P1、合并重复用例、将登出用例移至末尾）；
-- 明确请用户确认或微调执行范围，**人工确认后**再进入 `$app-test-runner` 真机执行。
+- 顶部附 **3–6 行精简「AI 预审摘要」**；
+- **强制按三类执行就绪度分组呈现**：
+  - **🟢 第一组：可直接自动跑（`ready`）**（标明 `run-suite` 或 `run-scenario`）
+  - **🟡 第二组：需人工确认前置账号与数据（`needs_confirmation`）**（列出每条的前置条件 ID 如 `PC-TC-008-pending_order`）
+  - **🔴 第三组：执行阻塞需调整方式（`blocked` / `manual`）**（说明阻塞原因与建议改 `manual` 或关联 `run-scenario`）
+- **必须暂停等待用户明确确认**：用户可增删改用例、勾选要执行的用例 ID 并确认前置条件；收到用户明确确认后，生成 `approval.json` 传入执行器（未勾选用例与未确认项一律拒绝执行）。

@@ -6,3 +6,5 @@ __pycache__/
 .page_map.json
 artifacts/
 qa-report/
+bindings.local.json
+*.local.json
