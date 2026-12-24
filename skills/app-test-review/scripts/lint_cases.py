@@ -169,9 +169,15 @@ NOISE_PATTERNS = [
 ]
 
 DESTRUCTIVE_PATTERNS = re.compile(
-    r"退出登录|登出|注销账号|删除账号|销户|解绑账号|清除(?:全部|所有)?(?:数据|缓存)|恢复出厂|切换(?:测试|生产|正式)环境|\blogout\b|\bsign\s*out\b|\bdelete\s+account\b",
+    r"退出登录|登出|注销账号|删除账号|销户|解绑账号|清除(?:全部|所有)?(?:数据|缓存)|恢复出厂|切换(?:测试|生产|正式)环境|"
+    r"全部移除|清空(?:全部|所有)?(?:清单|列表|愿望单|库存)|\blogout\b|\bsign\s*out\b|\bdelete\s+account\b",
     re.IGNORECASE,
 )
+NEGATED_DESTRUCTIVE_PATTERNS = re.compile(
+    rf"(?:取消|不(?:被)?|未|防误)\s*[「『“\"']?\s*(?:{DESTRUCTIVE_PATTERNS.pattern}|清空)",
+    re.IGNORECASE,
+)
+CONFIRMATION_CONTROL = re.compile(r"(?:点击|轻点|选择|按下)\s*[「『“\"']?\s*(取消|确认|确定)")
 
 EXCEPTION_COVERAGE_HINTS = re.compile(
     r"异常|失败|错误|空态|为空|无数据|边界|超长|非法|无效|断网|无网|弱网|离线|取消|返回|拒绝|冷启|重启|杀进程|权限|重试|超时|重复点击|并发",
@@ -206,6 +212,34 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / union if union else 0.0
 
 
+def _priority_counts(cases: list[Any]) -> dict[str, int]:
+    return {
+        priority: sum(1 for case in cases if isinstance(case, dict) and case.get("priority") == priority)
+        for priority in ("P0", "P1", "P2", "P3")
+    }
+
+
+def _is_destructive_case(title: str, actions: list[str], combined: str) -> bool:
+    cancelled = bool(NEGATED_DESTRUCTIVE_PATTERNS.search(combined))
+    for index, action in enumerate(actions):
+        positive = NEGATED_DESTRUCTIVE_PATTERNS.sub("", action)
+        match = DESTRUCTIVE_PATTERNS.search(positive)
+        if not match:
+            continue
+        # Opening a destructive confirmation and then cancelling it is not an
+        # applied state change. A later affirmative destructive action still is.
+        if re.match(r"(?:点击|轻点|选择|打开)", positive) and not re.search(r"确认|确定|提交|执行", positive[:match.start()]):
+            followup = " ".join([positive[match.end():], *actions[index + 1:]])
+            decision = CONFIRMATION_CONTROL.search(followup)
+            if decision and decision.group(1) == "取消" and not re.search(r"(?:并|后|再)(?:确认|确定|提交|执行)", positive):
+                cancelled = True
+                continue
+        return True
+    if any((decision := CONFIRMATION_CONTROL.search(action)) and decision.group(1) == "取消" for action in actions):
+        cancelled = True
+    return not cancelled and DESTRUCTIVE_PATTERNS.search(title) is not None
+
+
 def lint_cases(
     cases: Any,
     requirement_ids: list[str] | None = None,
@@ -213,9 +247,12 @@ def lint_cases(
     scenario_bindings: dict[str, set[str]] | None = None,
     scenario_case_ids: set[str] | None = None,
     cases_digest: str = "",
+    profile: str = "regular",
 ) -> dict[str, Any]:
     if not isinstance(cases, list):
         raise ValueError("cases.json root must be a JSON array")
+    if profile not in {"regular", "smoke"}:
+        raise ValueError("profile must be regular or smoke")
 
     # Map case_id -> allowed requirement_ids from validated scenarios (supports legacy scenario_case_ids too)
     sc_map: dict[str, set[str] | None] = {}
@@ -252,6 +289,21 @@ def lint_cases(
         case_blockers: list[str] = []
         case_preconditions: list[dict[str, str]] = []
 
+        for field, value, allowed in (
+            ("mode", mode, {"auto", "manual"}),
+            ("priority", priority, {"P0", "P1", "P2", "P3"}),
+        ):
+            if value not in allowed:
+                code = f"invalid_{field}"
+                findings.append({
+                    "severity": "high",
+                    "code": code,
+                    "case_id": cid,
+                    "execution_ready": False,
+                    "message": f"用例 {field} 缺失或无效，必须为 {' / '.join(sorted(allowed))}",
+                })
+                case_blockers.append(code)
+
         if cid in seen_ids:
             findings.append({
                 "severity": "high",
@@ -280,12 +332,14 @@ def lint_cases(
             auto_indices.append(idx)
 
         combined_parts = [title]
+        actions: list[str] = []
 
         for s_idx, step in enumerate(steps):
             if not isinstance(step, dict):
                 continue
             action = str(step.get("action") or "")
             expected = str(step.get("expected") or "")
+            actions.append(action)
             combined_parts.append(action)
             combined_parts.append(expected)
 
@@ -357,7 +411,7 @@ def lint_cases(
                         "message": msg,
                     })
 
-            if DESTRUCTIVE_PATTERNS.search(combined):
+            if _is_destructive_case(title, actions, combined):
                 destructive_auto_indices.append((idx, cid))
         elif mode == "manual":
             if AUTOMATABLE_MANUAL_HINTS.search(combined) and not MANUAL_JUSTIFICATION_HINTS.search(combined):
@@ -395,7 +449,7 @@ def lint_cases(
         # Determine review-manifest triage bucket for this case
         if mode == "manual":
             route = "manual"
-            readiness = "manual"
+            readiness = "blocked" if "invalid_priority" in case_blockers else "manual"
         elif case_blockers:
             route = "scenario" if bound_scenario else "suite"
             readiness = "blocked"
@@ -461,6 +515,21 @@ def lint_cases(
             "message": "当前用例疑似全为正向主流程，请快速核对 PRD 是否需要补齐高价值异常/边界/空态/冷启持久化用例",
         })
 
+    if profile == "regular":
+        priority_counts = _priority_counts(cases)
+        for priority, threshold, message in (
+            ("P1", 3, "建议补充 P1 异常、边界、持久化与回归覆盖"),
+            ("P2", 6, "建议补充 P2 次要流程、网络与兼容性覆盖"),
+        ):
+            if len(cases) >= threshold and priority_counts[priority] == 0:
+                findings.append({
+                    "severity": "info",
+                    "code": f"missing_{priority.lower()}_coverage",
+                    "case_id": "*",
+                    "execution_ready": True,
+                    "message": message,
+                })
+
     # 8. Bloat guard
     if len(cases) > MAX_HARD_CASES:
         findings.append({
@@ -479,7 +548,7 @@ def lint_cases(
             "message": f"用例总数 {len(cases)} 偏多（建议 ≤ {MAX_RECOMMENDED_CASES} 条），请检查低价值 P2/P3 冗余以避免真机耗时过长",
         })
 
-    return _finalize_lint_result(cases, findings, auto_indices, review_items, cases_digest=cases_digest)
+    return _finalize_lint_result(cases, findings, auto_indices, review_items, cases_digest=cases_digest, profile=profile)
 
 
 def _finalize_lint_result(
@@ -489,7 +558,11 @@ def _finalize_lint_result(
     review_items: list[dict[str, Any]],
     *,
     cases_digest: str = "",
+    profile: str = "regular",
 ) -> dict[str, Any]:
+    if profile not in {"regular", "smoke"}:
+        raise ValueError("profile must be regular or smoke")
+    priority_counts = _priority_counts(cases)
     high_count = sum(1 for f in findings if f["severity"] == "high")
     warning_count = sum(1 for f in findings if f["severity"] == "warning")
     info_count = sum(1 for f in findings if f["severity"] == "info")
@@ -528,6 +601,8 @@ def _finalize_lint_result(
     return {
         "ok": high_count == 0,
         "case_count": len(cases),
+        "profile": profile,
+        "priority_counts": priority_counts,
         "auto_count": auto_count,
         "manual_count": manual_count,
         "high_count": high_count,
@@ -544,6 +619,8 @@ def _finalize_lint_result(
         "review_manifest": {
             "schema": REVIEW_MANIFEST_SCHEMA,
             "cases_digest": cases_digest,
+            "profile": profile,
+            "priority_counts": priority_counts,
             "policy_version": "execution-policy-v1",
             "global_blockers": global_blockers,
             "items": review_items,
@@ -570,6 +647,7 @@ def main() -> int:
         help="Optional output path for case-review-v1 JSON bound to cases_digest",
     )
     parser.add_argument("--strict", action="store_true", help="Exit 1 when any high-severity finding exists")
+    parser.add_argument("--profile", choices=("regular", "smoke"), default="regular")
     args = parser.parse_args()
 
     try:
@@ -610,6 +688,7 @@ def main() -> int:
             args.requirements,
             scenario_bindings=scenario_bindings,
             cases_digest=cases_digest,
+            profile=args.profile,
         )
         if scenario_errors:
             result["findings"].extend(scenario_errors)
@@ -620,6 +699,7 @@ def main() -> int:
                 auto_indices,
                 result["review_manifest"]["items"],
                 cases_digest=cases_digest,
+                profile=args.profile,
             )
 
         if args.emit_review_manifest is not None:

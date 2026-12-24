@@ -3,7 +3,7 @@ set -euo pipefail
 
 # One-click local installer for Mobile App Agent (Codex Plugin + Custom Agent + 5 Skills)
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-VERSION="1.3.0"
+VERSION="1.3.2"
 
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 SKILLS_DIR="$CODEX_HOME/skills"
@@ -64,10 +64,15 @@ for skill in mobile-app-agent app-test-design app-test-review app-test-runner ap
   rm -rf "$SKILLS_DIR/$skill"
   cp -R "$SCRIPT_DIR/skills/$skill" "$SKILLS_DIR/$skill"
   find "$SKILLS_DIR/$skill" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+  find "$SKILLS_DIR/$skill" -name '*.py[cod]' -delete 2>/dev/null || true
   find "$SKILLS_DIR/$skill" -name '*.local.json' -delete 2>/dev/null || true
+  find "$SKILLS_DIR/$skill" -name '.wda_state' -type d -exec rm -rf {} + 2>/dev/null || true
+  find "$SKILLS_DIR/$skill" -name '.wda-derived-data' -type d -exec rm -rf {} + 2>/dev/null || true
+  find "$SKILLS_DIR/$skill" -name '.page_map.json' -delete 2>/dev/null || true
 done
 chmod +x \
   "$SKILLS_DIR/app-test-design/scripts/validate_cases.py" \
+  "$SKILLS_DIR/app-test-design/scripts/export_review_docs.py" \
   "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" \
   "$SKILLS_DIR/app-test-runner/scripts/local_device.py" \
   "$SKILLS_DIR/app-test-report/scripts/build_report.py"
@@ -145,15 +150,18 @@ tomllib.loads(agent_path.read_text(encoding="utf-8"))
 PY
 
 echo "==> 5/5 自检脚本运行..."
+python3 -B "$SKILLS_DIR/app-test-design/scripts/export_review_docs.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" wda status >/dev/null
 python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" run-scenario --help >/dev/null
+python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" inspect-locators --help >/dev/null
 python3 -B - "$SKILLS_DIR/app-test-runner/scripts" <<'PY'
 import sys
 
 sys.path.insert(0, sys.argv[1])
 import approval_contract
 import device_lease
+import locator_diagnostics
 import scenario_contract
 import scenario_runner
 from local_device import discover_tools

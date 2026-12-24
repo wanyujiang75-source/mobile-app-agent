@@ -26,6 +26,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -53,14 +54,18 @@ from device_lease import (
 from ios_probe import (
     check_ios_app_installed,
     check_wda_url,
+    discover_provisioning_profiles,
     discover_signing_identities,
     discover_wda_project,
     list_all_ios_devices,
     list_ios_apps,
     list_ios_devices,
     list_ios_simulator_apps,
+    list_ios_simulators,
+    summarize_device_signing_readiness,
     validate_wda_url,
 )
+from locator_diagnostics import analyze_snapshot_file
 from scenario_contract import ScenarioContractError, is_scenario_stage_flow, load_and_validate_scenario
 from scenario_runner import RoleRuntime, run_scenario
 
@@ -389,6 +394,7 @@ def cmd_devices(args) -> int:
     android: list[dict] = []
     ios: list[dict] = []
     signing: list[dict] = []
+    profiles: list[dict] = []
 
     if platform in ("all", "android"):
         android = list_android_devices(tools["adb"], serial_filter=serial_filter, fast=fast)
@@ -403,6 +409,20 @@ def cmd_devices(args) -> int:
                 ios = list(pool.map(lambda d: _probe_one_ios(tools["xcrun"], d, fast=fast), ios_raw))
         if not fast:
             signing = discover_signing_identities(run_text)
+            profiles = discover_provisioning_profiles(run_text, identities=signing)
+            for dev in ios:
+                if dev.get("kind") == "physical":
+                    dev["signing_readiness"] = summarize_device_signing_readiness(
+                        dev["serial"], signing, profiles
+                    )
+
+    profile_summaries = [
+        {
+            **{k: v for k, v in p.items() if k not in {"provisioned_devices", "cert_sha1s"}},
+            "cert_count": len(p.get("cert_sha1s") or []),
+        }
+        for p in profiles
+    ]
 
     print(json.dumps({
         "ok": True,
@@ -411,6 +431,7 @@ def cmd_devices(args) -> int:
         "android_devices": android,
         "ios_devices": ios,
         "ios_signing_teams": signing,
+        "ios_provisioning_profiles": profile_summaries,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -1019,6 +1040,98 @@ def _flow_references(path: Path, text: str):
     yield from extract_flow_references(path, text)
 
 
+try:
+    import yaml as _pyyaml
+except ImportError:  # pragma: no cover
+    _pyyaml = None
+
+
+def _yaml_scalar_str(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _parse_wda_yaml_steps(flow_text: str) -> list[tuple[str, dict[str, str]]]:
+    """Parse and validate the ENTIRE Maestro YAML AST for WDA before executing any device action.
+
+    Eliminates partial execution (e.g., clicking a wrong element before encountering an unsupported
+    relational selector like `below:` or `childOf:`).
+    """
+    if _pyyaml is None:
+        raise ValueError("PyYAML is required for WDA YAML capability preflight")
+    try:
+        docs = [d for d in _pyyaml.safe_load_all(flow_text) if d is not None]
+    except Exception as exc:
+        raise ValueError(f"invalid YAML syntax for WDA: {exc}") from None
+    if not docs:
+        raise ValueError("no executable WDA steps")
+
+    steps_doc = None
+    for idx, doc in enumerate(docs):
+        if isinstance(doc, dict):
+            if idx != 0 or len(docs) == 1:
+                raise ValueError("unsupported WDA document structure")
+            if "onFlowStart" in doc or "onFlowComplete" in doc:
+                raise ValueError("unsupported WDA flow hooks")
+        elif isinstance(doc, list):
+            if steps_doc is not None:
+                raise ValueError("multiple WDA step documents are not supported")
+            steps_doc = doc
+        else:
+            raise ValueError("unsupported WDA YAML document")
+
+    if not steps_doc:
+        raise ValueError("no executable WDA steps")
+
+    parsed: list[tuple[str, dict[str, str]]] = []
+    for step in steps_doc:
+        fields: dict[str, str] = {}
+        if isinstance(step, str):
+            cmd = step.strip()
+        elif isinstance(step, dict) and len(step) == 1:
+            raw_cmd, val = next(iter(step.items()))
+            if not isinstance(raw_cmd, str):
+                raise ValueError(f"unsupported WDA command key: {raw_cmd!r}")
+            cmd = raw_cmd.strip()
+            if val is None:
+                fields = {}
+            elif isinstance(val, dict):
+                if cmd not in WDA_STEP_FIELDS:
+                    raise ValueError(f"unsupported WDA command: {cmd}")
+                allowed = WDA_STEP_FIELDS[cmd]
+                extra = sorted(str(k) for k in val if str(k) not in allowed)
+                if extra:
+                    raise ValueError(f"unsupported WDA field(s) for {cmd}: {extra}")
+                for k, v in val.items():
+                    if isinstance(v, (dict, list)) or v is None:
+                        raise ValueError(f"unsupported nested/empty WDA field value for {cmd}.{k}")
+                    fields[str(k)] = _yaml_scalar_str(v).strip()
+            elif isinstance(val, (str, int, float, bool)):
+                if cmd not in {"tapOn", "assertVisible", "assertNotVisible", "inputText"}:
+                    raise ValueError(f"unsupported WDA scalar argument for {cmd}")
+                fields["text"] = _yaml_scalar_str(val).strip()
+            else:
+                raise ValueError(f"unsupported WDA step payload for {cmd}")
+        else:
+            raise ValueError(f"unsupported WDA syntax: {str(step)[:100]}")
+
+        if cmd not in WDA_STEP_FIELDS:
+            raise ValueError(f"unsupported WDA command: {cmd}")
+        if "clearState" in fields and fields["clearState"].lower() != "false":
+            raise ValueError("launch-v1 requires clearState: false")
+        if "index" in fields and not re.fullmatch(r"\d+", fields["index"]):
+            raise ValueError(f"invalid WDA index for {cmd}: {fields['index']}")
+        if cmd in {"tapOn", "assertVisible", "assertNotVisible"}:
+            if not (set(fields) & (WDA_SELECTOR_FIELDS - {"index"})):
+                raise ValueError(f"missing WDA selector for {cmd}")
+        elif cmd == "inputText":
+            if "text" not in fields:
+                raise ValueError("missing WDA text argument for inputText")
+        parsed.append((cmd, fields))
+    return parsed
+
+
 def _resolve_engine(
     requested: str,
     flow_path: Path,
@@ -1064,6 +1177,8 @@ def _resolve_engine(
     if requested == "legacy":
         if native:
             raise ValueError(".ad requires agent-device + @agent-device/replay; use --engine auto or export YAML")
+        if platform == "ios":
+            _parse_wda_yaml_steps(flow_text)
         return "legacy"
     if not native and requested == "auto":
         # Empirical routing: on Android, Maestro (--no-reinstall-driver) is faster and supports full syntax
@@ -1071,6 +1186,8 @@ def _resolve_engine(
         if platform == "android" and tools.get("maestro"):
             return "legacy"
         if any(LEGACY_COMMAND_RE.search(text) for text in sources.values()):
+            if platform == "ios":
+                _parse_wda_yaml_steps(flow_text)
             return "legacy"
     plugin = "@agent-device/replay" if native else "@agent-device/maestro"
     if tools.get("agent_device") and plugin in (tools.get("agent_device_plugins") or []):
@@ -1080,6 +1197,8 @@ def _resolve_engine(
             f"{suffix} requires agent-device >= 0.22.8 and {plugin}; "
             f"run npm install -g agent-device and agent-device plugins add {plugin}"
         )
+    if platform == "ios":
+        _parse_wda_yaml_steps(flow_text)
     return "legacy"
 
 
@@ -1119,11 +1238,29 @@ def _encode_png(data: bytes) -> str:
     return encoded
 
 
-def _extract_replay_state_dir(result: CmdOut) -> str:
-    """Extract temporary --state-dir reported by agent-device replay --keep-session."""
-    raw = (result.stdout or "") + "\n" + (result.stderr or "")
-    match = re.search(r"--state-dir\s+(\S+)", raw)
-    return match.group(1).strip("'\",.;)") if match else ""
+def _extract_replay_state_dir(result: CmdOut, session: str) -> str:
+    """Accept only isolated replay directories reported by agent-device."""
+    try:
+        response = json.loads(result.stdout)
+    except ValueError:
+        return ""
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, dict) or data.get("session", session) != session:
+        return ""
+    hint = str(data.get("hint") or "")
+    match = re.search(r"""--state-dir\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+--session\s+(\S+)""", hint)
+    if not match or match.group(4).strip("'\"") != session:
+        return ""
+    path = Path(next(value for value in match.groups()[:3] if value is not None))
+    if not path.is_absolute() or not re.fullmatch(r"agent-device-replay-daemon-[\w-]+", path.name):
+        return ""
+    try:
+        temp_roots = {Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
+        if path.parent.resolve() in temp_roots and not path.is_symlink() and path.is_dir():
+            return str(path)
+    except (OSError, RuntimeError):
+        pass
+    return ""
 
 
 class _DeviceWorker:
@@ -1134,17 +1271,24 @@ class _DeviceWorker:
         self.args = args
         self.serial = serial
         self.session = ""
+        self.state_dir = ""
+        self._native_session = ""
+        self._native_state_dir = ""
         self.shared_wda: _LocalWdaClient | None = None
         self.skip_reinstall: bool | None = None
         self.engines_used: set[str] = set()
 
     def _close_agent_session(self, session: str = "", state_dir: str = "") -> None:
         target_session = session or self.session
-        if not target_session or not self.tools.get("agent_device"):
+        target_state_dir = state_dir or (self.state_dir if not session or session == self.session else "")
+        if not target_session or not target_state_dir or not self.tools.get("agent_device"):
             return
-        cmd = [self.tools["agent_device"], "close"]
-        if state_dir:
-            cmd.extend(["--state-dir", state_dir])
+        if target_session == self.session:
+            if target_state_dir != self.state_dir:
+                return
+        elif (target_session, target_state_dir) != (self._native_session, self._native_state_dir):
+            return
+        cmd = [self.tools["agent_device"], "close", "--state-dir", target_state_dir]
         cmd.extend(["--session", target_session, "--json"])
         result = run_text(cmd, timeout=20.0)
         if error := _agent_error(result):
@@ -1154,13 +1298,20 @@ class _DeviceWorker:
             self.session = ""
 
     def close(self) -> None:
-        self._close_agent_session()
+        try:
+            self._close_agent_session()
+        finally:
+            if self.state_dir:
+                shutil.rmtree(self.state_dir, ignore_errors=True)
+                self.state_dir = ""
         if self.shared_wda is not None:
             self.shared_wda.close()
 
     def _screenshot(self, path: Path, *, session: str = "", state_dir: str = "") -> str:
         # Never attribute a previous run's file to this attempt.
         path.unlink(missing_ok=True)
+        scaled_path = path.with_name(f"{path.stem}.scaled.png")
+        scaled_path.unlink(missing_ok=True)
         cmd = [self.tools["agent_device"], "screenshot", str(path)]
         if state_dir:
             cmd.extend(["--state-dir", state_dir])
@@ -1172,19 +1323,55 @@ class _DeviceWorker:
             with path.open("rb") as shot:
                 return _encode_png(shot.read(MAX_SCREENSHOT_BYTES + 1))
         except (OSError, ValueError, RuntimeError):
-            if self.args.platform != "android":
+            if self.args.platform == "android":
+                return _encode_png(capture_android_png(self.tools["adb"], self.serial, path))
+            xcrun = self.tools.get("xcrun")
+            if self.args.platform != "ios" or not xcrun or self.serial == "booted":
                 raise
-            return _encode_png(capture_android_png(self.tools["adb"], self.serial, path))
+            if not any(sim["serial"] == self.serial for sim in list_ios_simulators(run_text, xcrun)):
+                raise
+            # A failed primary command may have left a file; require a new capture.
+            path.unlink(missing_ok=True)
+            result = run_text([xcrun, "simctl", "io", self.serial, "screenshot", str(path)], timeout=20.0)
+            if result.code != 0 or not path.is_file():
+                raise RuntimeError(f"simctl screenshot failed: {result.stderr[:500]}")
+            if path.stat().st_size > MAX_SCREENSHOT_BYTES:
+                result = run_text(["sips", "-Z", "640", str(path), "--out", str(scaled_path)], timeout=20.0)
+                if result.code != 0 or not scaled_path.is_file():
+                    raise RuntimeError(f"sips screenshot scaling failed: {result.stderr[:500]}")
+                with scaled_path.open("rb") as shot:
+                    return _encode_png(shot.read(MAX_SCREENSHOT_BYTES + 1))
+            with path.open("rb") as shot:
+                return _encode_png(shot.read(MAX_SCREENSHOT_BYTES + 1))
 
     def _retry_if_orphan_claim(self, binary: str, cmd: list[str], own_session: str, timeout: float) -> tuple[CmdOut, str]:
         res = run_text(cmd, timeout=timeout)
         error = _agent_error(res)
-        if error and "DEVICE_IN_USE" in error:
-            orphan = re.search(r'"(mobile-[0-9a-f]{32})"', error)
-            if orphan and orphan.group(1) != own_session:
-                run_text([binary, "close", "--session", orphan.group(1), "--json"], timeout=15.0)
-                res = run_text(cmd, timeout=timeout)
-                error = _agent_error(res)
+        if "DEVICE_IN_USE" not in error or "DEVICE_CLAIM_LIVE_OWNER" in error:
+            return res, error
+        own_state_dir = (
+            self.state_dir if own_session == self.session else
+            self._native_state_dir if own_session == self._native_session else ""
+        )
+        # A generated-looking name is not proof of ownership. Only recover our
+        # exact session, and never treat a name in a hint as the device owner.
+        try:
+            response = json.loads(res.stdout.strip() or res.stderr)
+            claim = response.get("error") if isinstance(response, dict) else None
+        except ValueError:
+            return res, error
+        if not isinstance(claim, dict) or claim.get("code") != "DEVICE_IN_USE":
+            return res, error
+        message = str(claim.get("message") or "")
+        owners = set(re.findall(r'(?:session|owner|by)\s+["\'](mobile-[0-9a-f]{32})["\']', message, re.I))
+        names = set(re.findall(r"\bmobile-[0-9a-f]{32}\b", error))
+        if own_state_dir and owners == names == {own_session}:
+            shared = own_session == self.session
+            self._close_agent_session(own_session, state_dir=own_state_dir)
+            if shared:
+                self.session = own_session
+            res = run_text(cmd, timeout=timeout)
+            error = _agent_error(res)
         return res, error
 
     def agent_attempt(self, flow_path: Path, case_dir: Path, attempt: int) -> dict:
@@ -1199,6 +1386,7 @@ class _DeviceWorker:
         path = case_dir / f"attempt-{attempt}" / "agent-device.png"
         path.parent.mkdir(parents=True, exist_ok=True)
         replay_state_dir = ""
+        native_state_dir = ""
         active_session = ""
         try:
             if native_ad:
@@ -1208,17 +1396,25 @@ class _DeviceWorker:
                 if android:
                     run_text([self.tools["adb"], "-s", self.serial, "shell", "am", "force-stop", self.args.app_id], timeout=5.0)
                 active_session = f"mobile-{uuid4().hex}"
+                native_state_dir = tempfile.mkdtemp(prefix="mobile-ad-native-")
+                self._native_session = active_session
+                self._native_state_dir = replay_state_dir = native_state_dir
                 replay = [
                     binary, "replay", str(flow_path), *device_flags,
-                    "--session", active_session, "--keep-session", "--timeout", "180000", "--json",
+                    "--session", active_session, "--state-dir", native_state_dir,
+                    "--keep-session", "--timeout", "180000", "--json",
                 ]
                 replay_res, error = self._retry_if_orphan_claim(binary, replay, active_session, timeout=190.0)
-                replay_state_dir = _extract_replay_state_dir(replay_res)
+                if not error:
+                    replay_state_dir = _extract_replay_state_dir(replay_res, active_session) or native_state_dir
+                    self._native_state_dir = replay_state_dir
             else:
+                if not self.state_dir:
+                    self.state_dir = tempfile.mkdtemp(prefix="mobile-ad-")
                 if not self.session:
                     self.session = f"mobile-{uuid4().hex}"
                 active_session = self.session
-                target = [*device_flags, "--session", active_session]
+                target = [*device_flags, "--session", active_session, "--state-dir", self.state_dir]
                 launch = [binary, "open", self.args.app_id, *target, "--relaunch", "--no-snapshot", "--json"]
                 _, error = self._retry_if_orphan_claim(binary, launch, active_session, timeout=120.0)
                 if error:
@@ -1226,12 +1422,18 @@ class _DeviceWorker:
                 replay = [binary, "replay", str(flow_path), "--maestro", *target, "--timeout", "180000", "--json"]
                 replay_res = run_text(replay, timeout=190.0)
                 error = _agent_error(replay_res)
-                replay_state_dir = _extract_replay_state_dir(replay_res)
+                replay_state_dir = self.state_dir
+
+            if "DEVICE_IN_USE" in error or "DEVICE_CLAIM_LIVE_OWNER" in error:
+                return {"status": "error", "log": f"agent-device replay: {error[:4000]}", "screenshot": ""}
 
             log = f"agent-device replay: {error[:4000] or 'passed'}"
             png = ""
             try:
                 png = self._screenshot(path, session=active_session, state_dir=replay_state_dir)
+                scaled_path = path.with_name(f"{path.stem}.scaled.png")
+                if scaled_path.is_file():
+                    path = scaled_path
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 log += f"\nscreenshot error: {str(exc)[:500]}"
             status = "passed"
@@ -1245,7 +1447,12 @@ class _DeviceWorker:
             }
         finally:
             if native_ad and active_session:
-                self._close_agent_session(active_session, state_dir=replay_state_dir)
+                try:
+                    self._close_agent_session(active_session, state_dir=replay_state_dir)
+                finally:
+                    self._native_session = self._native_state_dir = ""
+                    if native_state_dir:
+                        shutil.rmtree(native_state_dir, ignore_errors=True)
             if android:
                 _restore_android_device_state(self.tools["adb"], self.serial)
 
@@ -1312,35 +1519,11 @@ def _run_ios_attempt(wda: _LocalWdaClient, flow_text: str, out_dir: Path, attemp
     png_b64 = ""
     shot_path = art_dir / "screenshot.png"
     try:
+        # Guard: validate ENTIRE YAML AST before relaunching or touching the device (zero partial clicks!)
+        parsed_steps = _parse_wda_yaml_steps(flow_text)
         # Guard: always enforce launch-v1 retained-state restart between cases & attempts
         wda.relaunch()
-        parts = re.split(r"(?m)^---[ \t]*(?:#.*)?$", flow_text, maxsplit=1)
-        if len(parts) == 2 and re.search(r"(?m)^\s*onFlow(?:Start|Complete):", parts[0]):
-            raise ValueError("unsupported WDA flow hooks")
-        body_lines = [line.rstrip() for line in parts[-1].splitlines() if line.strip() and not line.lstrip().startswith("#")]
-        if not body_lines:
-            raise ValueError("no executable WDA steps")
-        i = 0
-        while i < len(body_lines):
-            line = body_lines[i]
-            i += 1
-            m = STEP_RE.fullmatch(line)
-            if not m:
-                raise ValueError(f"unsupported WDA syntax: {line[:100]}")
-            cmd, raw = m.groups()
-            fields: dict[str, str] = {}
-            if raw is None and line.endswith(":"):
-                while i < len(body_lines) and (fm := FIELD_RE.fullmatch(body_lines[i])):
-                    fields[fm.group(1)] = fm.group(2).strip().strip("'\"")
-                    i += 1
-            elif raw is not None:
-                if raw.lstrip().startswith(("{", "[")):
-                    raise ValueError(f"unsupported WDA inline fields for {cmd}")
-                fields["text"] = raw.strip().strip("'\"")
-            if cmd not in WDA_STEP_FIELDS or set(fields) - WDA_STEP_FIELDS[cmd]:
-                raise ValueError(f"unsupported WDA command or field: {cmd} {sorted(fields)}")
-            if "clearState" in fields and fields["clearState"].lower() != "false":
-                raise ValueError("launch-v1 requires clearState: false")
+        for cmd, fields in parsed_steps:
             if cmd in {"tapOn", "assertVisible", "assertNotVisible"}:
                 index = int(fields.get("index", "0"))
                 expected = cmd != "assertNotVisible"
@@ -1436,6 +1619,7 @@ def _materialize_frozen_flow(flow: _Flow, base_dir: Path) -> tuple[Path, Path]:
 
 def _execute_single_case(
     device: _DeviceWorker, *, case_id: str, title: str, requirement_id: str, flow: _Flow, out_dir: Path,
+    requirement_ids: list[str] | None = None,
 ) -> tuple[dict, str, str]:
     if not identifier(case_id):
         raise ValueError(f"invalid case ID: {case_id}")
@@ -1455,6 +1639,9 @@ def _execute_single_case(
                 # One capability fallback, not a reproduction. Any retry stays on legacy.
                 prefix = result["log"] + "\n[engine-fallback: agent-device -> legacy]\n"
                 engine = "legacy"
+                if device.args.platform == "ios":
+                    # Pre-flight full YAML AST before connecting WDA or touching the device.
+                    _parse_wda_yaml_steps(flow.text)
             result = device.legacy_attempt(frozen_path, flow.text, case_dir, attempt)
             result["log"] = prefix + result["log"]
             return result
@@ -1486,7 +1673,7 @@ def _execute_single_case(
         "id": case_id,
         "title": title or case_id,
         "mode": "auto",
-        "requirement_ids": [requirement_id],
+        "requirement_ids": list(requirement_ids) if requirement_ids else [requirement_id],
         "status": result["status"],
         "log": f"[engine: {engine}] [device: {device.serial}]\n" + result["log"][:16000],
         "screenshot": result["screenshot"],
@@ -1561,28 +1748,99 @@ def cmd_run_flow(args) -> int:
     return 0 if case_record["status"] == "passed" else 1
 
 
-def _write_manifest(out_dir: Path, *, project_id: str, requirement_id: str, app_id: str, serial: str, cases: list[dict]) -> Path:
-    statuses = {c["status"] for c in cases}
-    if not cases:
-        run_status = "error"
-    elif "failed" in statuses:
-        run_status = "failed"
-    elif "error" in statuses:
-        run_status = "error"
-    elif statuses <= {"passed"}:
-        run_status = "passed"
+def _compute_run_status(cases: list[dict], selected_case_ids: list[str] | None = None) -> str:
+    if selected_case_ids is not None:
+        sel = set(selected_case_ids)
+        relevant = [c for c in cases if c.get("id") in sel]
     else:
-        run_status = "blocked"
-    digest = hashlib.sha256(json.dumps([c["id"] for c in cases]).encode()).hexdigest()
+        relevant = [c for c in cases if c.get("status") != "not_run"]
+    statuses = {c.get("status") for c in relevant}
+    if not relevant:
+        return "error"
+    if "interrupted" in statuses:
+        return "interrupted"
+    if "canceled" in statuses:
+        return "canceled"
+    if "failed" in statuses:
+        return "failed"
+    if "error" in statuses:
+        return "error"
+    if "blocked" in statuses:
+        return "blocked"
+    if statuses & {"unknown", "not_run", "skipped"}:
+        return "unknown"
+    if statuses <= {"passed", "flaky"}:
+        return "flaky" if "flaky" in statuses else "passed"
+    return "blocked"
+
+
+def _write_manifest(
+    out_dir: Path,
+    *,
+    project_id: str,
+    requirement_id: str,
+    app_id: str,
+    serial: str,
+    cases: list[dict],
+    run_id: str = "",
+    task_id: str = "",
+    cases_digest: str = "",
+    selected_case_ids: list[str] | None = None,
+    coverage_scope: str = "",
+    phase: str = "final",
+) -> Path:
+    frozen_run_id = run_id or f"run-{uuid4().hex[:16]}"
+    frozen_task_id = task_id or f"local-suite-{uuid4().hex[:12]}"
+    sel_ids = (
+        list(selected_case_ids)
+        if selected_case_ids is not None
+        else [c["id"] for c in cases if c.get("mode") == "auto"]
+    )
+    selection_digest = hashlib.sha256(
+        json.dumps(sel_ids, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    digest = cases_digest or selection_digest
+    partial_path = out_dir / "manifest.partial.json"
+
+    if phase == "running":
+        checkpoint = {
+            "phase": "running",
+            "project_id": project_id,
+            "task_id": frozen_task_id,
+            "requirement_id": requirement_id,
+            "case_revision": "local-v1",
+            "run_id": frozen_run_id,
+            "version_id": "v1",
+            "digest": digest,
+            "selection_digest": selection_digest,
+            "selected_case_ids": sel_ids,
+            "coverage_scope": coverage_scope or "selected_only",
+            "app_id": app_id,
+            "environment_revision": "launch-v1",
+            "serial": serial,
+            "run_status": "unknown",
+            "cases": cases,
+        }
+        payload = json.dumps(checkpoint, ensure_ascii=False, indent=2) + "\n"
+        if len(payload.encode("utf-8")) > MAX_MANIFEST_BYTES:
+            raise ValueError(
+                f"manifest exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB report limit; split this suite into smaller batches"
+            )
+        atomic_write(partial_path, payload)
+        return partial_path
+
+    run_status = _compute_run_status(cases, sel_ids)
     manifest = {
         "project_id": project_id,
-        "task_id": f"local-suite-{int(time.time())}",
+        "task_id": frozen_task_id,
         "requirement_id": requirement_id,
         "case_revision": "local-v1",
-        "run_id": f"run-{int(time.time())}",
+        "run_id": frozen_run_id,
         "version_id": "v1",
         "digest": digest,
-        "selection_digest": digest,
+        "selection_digest": selection_digest,
+        "selected_case_ids": sel_ids,
+        "coverage_scope": coverage_scope or "selected_only",
         "app_id": app_id,
         "environment_revision": "launch-v1",
         "serial": serial,
@@ -1596,6 +1854,7 @@ def _write_manifest(out_dir: Path, *, project_id: str, requirement_id: str, app_
             f"manifest exceeds the {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB report limit; split this suite into smaller batches"
         )
     atomic_write(manifest_path, payload)
+    partial_path.unlink(missing_ok=True)
     return manifest_path
 
 
@@ -1653,32 +1912,105 @@ def cmd_run_suite(args) -> int:
         item["flow"] = _Flow.load(item["flow"], args.engine, tools, platform=args.platform)
 
     flow_digests = {item["id"]: item["flow"].bundle_digest for item in items}
-    _require_approval(
+    selected_case_ids = [item["id"] for item in items]
+    appr = _require_approval(
         args,
-        requested_case_ids=[item["id"] for item in items],
+        requested_case_ids=selected_case_ids,
         route="suite",
         requested_flow_digests=flow_digests,
     )
 
+    # Use frozen cases.json (read ONCE during approval verification) for full-requirement coverage when available.
+    frozen_req_cases: list[dict] = []
+    coverage_scope = "selected_only"
+    cases_digest = ""
+    frozen_cases_doc = appr.get("cases_doc")
+    if isinstance(frozen_cases_doc, list):
+        candidate_req_cases = [
+            c for c in frozen_cases_doc
+            if isinstance(c, dict)
+            and isinstance(c.get("id"), str)
+            and isinstance(c.get("requirement_ids"), list)
+            and args.requirement_id in c["requirement_ids"]
+        ]
+        by_id = {c["id"]: c for c in candidate_req_cases}
+        if all(cid in by_id for cid in selected_case_ids):
+            if len(candidate_req_cases) > MAX_REPORT_CASES:
+                raise ValueError(
+                    f"requirement '{args.requirement_id}' has {len(candidate_req_cases)} frozen cases, "
+                    f"exceeding the {MAX_REPORT_CASES}-case report limit"
+                )
+            for item in items:
+                fc = by_id[item["id"]]
+                if fc.get("mode") != "auto":
+                    raise ValueError(f"selected case '{item['id']}' has mode '{fc.get('mode')}' in frozen cases.json")
+                if isinstance(fc.get("title"), str) and fc["title"].strip():
+                    item["title"] = fc["title"]
+                item["requirement_ids"] = list(fc["requirement_ids"])
+            frozen_req_cases = candidate_req_cases
+            coverage_scope = "full_requirement"
+            cases_digest = str(appr.get("cases_digest") or "")
+
+    frozen_run_id = f"run-{uuid4().hex[:16]}"
+    frozen_task_id = f"local-suite-{uuid4().hex[:12]}"
     lock = threading.Lock()
+    stop_event = threading.Event()
     results_by_id: dict[str, dict] = {}
     engines_used = set()
+
+    def build_final_cases() -> list[dict]:
+        selected_records: dict[str, dict] = {}
+        for it in items:
+            cid = it["id"]
+            if cid in results_by_id:
+                selected_records[cid] = results_by_id[cid]
+            else:
+                selected_records[cid] = {
+                    "id": cid,
+                    "title": it["title"],
+                    "mode": "auto",
+                    "requirement_ids": list(it.get("requirement_ids") or [it["requirement_id"]]),
+                    "status": "interrupted",
+                    "log": "suite execution interrupted before case completed",
+                    "screenshot": "",
+                }
+        if not frozen_req_cases:
+            return [selected_records[it["id"]] for it in items]
+        merged: list[dict] = []
+        for fc in frozen_req_cases:
+            cid = fc["id"]
+            if cid in selected_records:
+                merged.append(selected_records[cid])
+            else:
+                merged.append({
+                    "id": cid,
+                    "title": str(fc.get("title") or cid),
+                    "mode": str(fc.get("mode") or "auto"),
+                    "requirement_ids": list(fc.get("requirement_ids") or [args.requirement_id]),
+                    "status": "not_run",
+                    "log": "",
+                    "screenshot": "",
+                })
+        return merged
 
     def worker(worker_serial: str, shard: list[dict]):
         device = _DeviceWorker(tools, args, worker_serial)
         try:
             for item in shard:
+                if stop_event.is_set():
+                    break
                 try:
                     rec, _, _ = _execute_single_case(
                         device, case_id=item["id"], title=item["title"], requirement_id=item["requirement_id"],
                         flow=item["flow"], out_dir=out_dir,
+                        requirement_ids=item.get("requirement_ids"),
                     )
                 except Exception as exc:
                     rec = {
                         "id": item["id"],
                         "title": item["title"],
                         "mode": "auto",
-                        "requirement_ids": [item["requirement_id"]],
+                        "requirement_ids": list(item.get("requirement_ids") or [item["requirement_id"]]),
                         "status": "error",
                         "log": f"suite case execution error: {exc}",
                         "screenshot": "",
@@ -1694,37 +2026,88 @@ def cmd_run_suite(args) -> int:
                         app_id=args.app_id,
                         serial=serials[0],
                         cases=ordered,
+                        run_id=frozen_run_id,
+                        task_id=frozen_task_id,
+                        cases_digest=cases_digest,
+                        selected_case_ids=selected_case_ids,
+                        coverage_scope=coverage_scope,
+                        phase="running",
                     )
         finally:
             device.close()
 
     shards = [items[i::len(serials)] for i in range(len(serials))]
     lease_keys = [device_resource_key(args.platform, s) for s in serials]
+    manifest_path: Path | None = None
+    final_cases: list[dict] = []
     with acquire_leases(lease_keys, command="run-suite"):
-        if len(serials) == 1:
-            worker(serials[0], shards[0])
-        else:
-            with ThreadPoolExecutor(max_workers=len(serials)) as pool:
+        try:
+            if len(serials) == 1:
+                worker(serials[0], shards[0])
+            else:
+                pool = ThreadPoolExecutor(max_workers=len(serials))
                 futs = [pool.submit(worker, s, sh) for s, sh in zip(serials, shards) if sh]
-                for fut in futs:
-                    fut.result()
+                try:
+                    for fut in futs:
+                        fut.result()
+                except BaseException:
+                    stop_event.set()
+                    raise
+                finally:
+                    pool.shutdown(wait=True)
+        except BaseException:
+            stop_event.set()
+            final_cases = build_final_cases()
+            try:
+                _write_manifest(
+                    out_dir,
+                    project_id=args.project_id,
+                    requirement_id=args.requirement_id,
+                    app_id=args.app_id,
+                    serial=serials[0],
+                    cases=final_cases,
+                    run_id=frozen_run_id,
+                    task_id=frozen_task_id,
+                    cases_digest=cases_digest,
+                    selected_case_ids=selected_case_ids,
+                    coverage_scope=coverage_scope,
+                    phase="final",
+                )
+            except Exception:
+                pass
+            raise
+        final_cases = build_final_cases()
+        manifest_path = _write_manifest(
+            out_dir,
+            project_id=args.project_id,
+            requirement_id=args.requirement_id,
+            app_id=args.app_id,
+            serial=serials[0],
+            cases=final_cases,
+            run_id=frozen_run_id,
+            task_id=frozen_task_id,
+            cases_digest=cases_digest,
+            selected_case_ids=selected_case_ids,
+            coverage_scope=coverage_scope,
+            phase="final",
+        )
 
-    ordered_cases = [results_by_id[it["id"]] for it in items if it["id"] in results_by_id]
-    manifest_path = _write_manifest(
-        out_dir,
-        project_id=args.project_id,
-        requirement_id=args.requirement_id,
-        app_id=args.app_id,
-        serial=serials[0],
-        cases=ordered_cases,
-    )
+    sel_set = set(selected_case_ids)
+    selected_final = [c for c in final_cases if c["id"] in sel_set]
+    run_status = _compute_run_status(final_cases, selected_case_ids)
     counts = {
-        "total": len(ordered_cases),
-        "passed": sum(c["status"] == "passed" for c in ordered_cases),
-        "failed": sum(c["status"] == "failed" for c in ordered_cases),
-        "error": sum(c["status"] == "error" for c in ordered_cases),
-        "confirmed_defects": sum(c.get("defect_label") == "confirmed_defect" for c in ordered_cases),
-        "pending_defects": sum(c.get("defect_label") == "pending_confirmation" for c in ordered_cases),
+        "total": len(final_cases),
+        "selected": len(selected_final),
+        "unselected_auto": sum(c["mode"] == "auto" and c["id"] not in sel_set for c in final_cases),
+        "manual": sum(c["mode"] == "manual" for c in final_cases),
+        "passed": sum(c["status"] == "passed" for c in selected_final),
+        "failed": sum(c["status"] == "failed" for c in selected_final),
+        "error": sum(c["status"] == "error" for c in selected_final),
+        "interrupted": sum(c["status"] == "interrupted" for c in selected_final),
+        "confirmed_defects": sum(c.get("defect_label") == "confirmed_defect" for c in selected_final),
+        "pending_defects": sum(c.get("defect_label") == "pending_confirmation" for c in selected_final),
+        "coverage_scope": coverage_scope,
+        "run_status": run_status,
     }
     print(json.dumps({
         "ok": True,
@@ -1733,7 +2116,7 @@ def cmd_run_suite(args) -> int:
         "engines_used": sorted(engines_used),
         "summary": counts,
     }, ensure_ascii=False, indent=2))
-    return 0 if counts["failed"] == 0 and counts["error"] == 0 else 1
+    return 0 if run_status == "passed" else 1
 
 
 def _verify_scenario_role_device(tools: dict, rt: RoleRuntime) -> tuple[bool, str]:
@@ -1769,6 +2152,17 @@ def _verify_scenario_role_device(tools: dict, rt: RoleRuntime) -> tuple[bool, st
     if app is None:
         return False, f"target app '{rt.app_id}' is not installed on {rt.device_kind} '{rt.serial}'"
     return True, "ready"
+
+
+def cmd_inspect_locators(args) -> int:
+    diag = analyze_snapshot_file(Path(args.input), shadow_area_ratio=args.shadow_threshold)
+    payload = json.dumps(diag, ensure_ascii=False, indent=2) + "\n"
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(out_path, payload)
+    print(payload, end="")
+    return 0
 
 
 def cmd_run_scenario(args) -> int:
@@ -1835,6 +2229,11 @@ def main() -> int:
     p_ins.add_argument("--compact", action="store_true", help="Also emit compact filtered UI nodes JSON")
     p_ins.add_argument("--out", default="./artifacts/inspect")
 
+    p_loc = sub.add_parser("inspect-locators", help="Read-only cross-framework locator diagnostic on a UI snapshot JSON/XML")
+    p_loc.add_argument("--input", required=True, help="Path to agent-device snapshot JSON, WDA XML, or Android UIAutomator XML")
+    p_loc.add_argument("--shadow-threshold", type=float, default=0.35, help="Container area ratio threshold for advisory shadowing signal")
+    p_loc.add_argument("--out", default="", help="Optional path to write diagnostic JSON")
+
     p_pm = sub.add_parser("page-map", help="Manage local (app_id, app_build) selector cache")
     p_pm.add_argument("pm_action", choices=["get", "put", "clear"])
     p_pm.add_argument("--app-id", required=True)
@@ -1894,6 +2293,12 @@ def main() -> int:
         return cmd_wda(args)
     if args.command == "inspect":
         return cmd_inspect(args)
+    if args.command == "inspect-locators":
+        try:
+            return cmd_inspect_locators(args)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 2
     if args.command == "page-map":
         return cmd_page_map(args)
     try:

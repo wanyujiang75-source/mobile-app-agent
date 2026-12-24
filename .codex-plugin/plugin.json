@@ -1,7 +1,7 @@
 {
   "name": "mobile-app-agent",
-  "version": "1.3.0",
-  "description": "本地移动测试插件：用例设计、AI 预审与人工确认、agent-device 增量探查、Android/iOS 双引擎批量跑测及离线 HTML/JSON 验收报告。",
+  "version": "1.3.2",
+  "description": "本地移动测试插件：两阶段 P0/P1/P2 用例设计、AI 预审与 Markdown/XMind 评审导出、agent-device 增量探查、Android/iOS 双引擎批量跑测及离线 HTML/JSON 验收报告。",
   "author": {
     "name": "wanyujiang75-source"
   },
@@ -11,8 +11,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Mobile App Agent",
-    "shortDescription": "AI 预审与人工确认后，用 agent-device @ref 极速探索并统一 Maestro YAML 双引擎真机跑测。",
-    "longDescription": "mobile-app-agent 串联 app-test-design 用例设计、app-test-review 单轮 AI 预审与人工确认、app-test-runner 真机批量执行和 app-test-report 离线报告。探索阶段用 agent-device 的 @ref 精简快照快速定位真实控件，统一输出标准 Maestro YAML（同时兼容 .ad）。run-suite --engine auto 按平台智能路由：Android 优先直走更快的 Maestro（缺 Maestro 时走 agent-device），iOS 优先走 agent-device --maestro 共享单会话并自动回退 WDA。断言失败自动二次复现并保留截图。",
+    "shortDescription": "两阶段 P0/P1/P2 用例设计与评审导出，人工确认后用 agent-device @ref 探索并双引擎真机跑测。",
+    "longDescription": "mobile-app-agent 串联 app-test-design 两阶段 P0/P1/P2 分层设计与 Markdown/XMind 大纲导出、app-test-review 单轮 AI 预审与人工确认、app-test-runner 真机/模拟器批量执行和 app-test-report 离线报告。探索阶段用 agent-device 的 @ref 精简快照快速校准真实控件，统一输出标准 Maestro YAML（同时兼容 .ad）。run-suite --engine auto 按平台智能路由：Android 优先直走更快的 Maestro（缺 Maestro 时走 agent-device），iOS 优先走 agent-device --maestro（worker 自有 --state-dir 共享常驻单 daemon）并自动回退 WDA。断言失败自动二次复现并保留可归属截图。",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [

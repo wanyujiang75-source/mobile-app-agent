@@ -35,6 +35,8 @@ REPRODUCTION_LABELS = {"confirmed_defect": "reproduced", "pending_confirmation":
 CASE_DETAILS = {"log", "log_ref", "screenshot", "screenshot_ref", "defect", *REPRODUCTION_FIELDS}
 BINDINGS = ("project_id", "task_id", "requirement_id", "case_revision", "run_id", "version_id", "digest",
             "selection_digest", "app_id", "environment_revision", "serial", "run_status")
+MANIFEST_OPTIONAL_FIELDS = {"selected_case_ids", "coverage_scope"}
+COVERAGE_SCOPES = {"full_requirement", "selected_only"}
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -138,7 +140,13 @@ def case_result(case, manifest, path):
     if not choice(case["mode"], {"auto", "manual"}) or not choice(case["status"], CASE_STATUSES):
         raise ContractError(f"{path} has an unsupported mode or status")
     refs = case["requirement_ids"]
-    if not isinstance(refs, list) or refs != [manifest["requirement_id"]]:
+    if (
+        not isinstance(refs, list)
+        or not refs
+        or not all(identifier(r) for r in refs)
+        or len(set(refs)) != len(refs)
+        or manifest["requirement_id"] not in refs
+    ):
         raise ContractError(f"{path}.requirement_ids must identify the frozen requirement")
     log = case.get("log", "")
     if not isinstance(log, str) or len(log.encode("utf-8")) > MAX_LOG_BYTES:
@@ -172,8 +180,29 @@ def case_result(case, manifest, path):
             "defect_evidence_ids": defect_refs if confirmed else [], **reproduction}
 
 
+def _expected_run_status(selected_cases):
+    statuses = {c["status"] for c in selected_cases}
+    if not selected_cases:
+        return "error"
+    if "interrupted" in statuses:
+        return "interrupted"
+    if "canceled" in statuses:
+        return "canceled"
+    if "failed" in statuses:
+        return "failed"
+    if "error" in statuses:
+        return "error"
+    if "blocked" in statuses:
+        return "blocked"
+    if statuses & {"unknown", "not_run", "skipped"}:
+        return "unknown"
+    if statuses <= {"passed", "flaky"}:
+        return "flaky" if "flaky" in statuses else "passed"
+    return "blocked"
+
+
 def build_report(manifest):
-    fields(manifest, (*BINDINGS, "cases"), set(), "manifest")
+    fields(manifest, (*BINDINGS, "cases"), MANIFEST_OPTIONAL_FIELDS, "manifest")
     for key in BINDINGS:
         value = manifest[key]
         if key == "run_status":
@@ -190,21 +219,97 @@ def build_report(manifest):
     cases = [case_result(case, manifest, f"cases[{index}]") for index, case in enumerate(source)]
     if len({case["id"] for case in cases}) != len(cases):
         raise ContractError("manifest.cases contains duplicate case IDs")
+
     automatic = [case for case in cases if case["mode"] == "auto"]
+    auto_by_id = {case["id"]: case for case in automatic}
+    has_selected_list = "selected_case_ids" in manifest
+    if has_selected_list:
+        raw_selected = manifest["selected_case_ids"]
+        if (
+            not isinstance(raw_selected, list)
+            or not raw_selected
+            or not all(identifier(cid) for cid in raw_selected)
+            or len(set(raw_selected)) != len(raw_selected)
+        ):
+            raise ContractError("manifest.selected_case_ids must be a non-empty list of unique case IDs")
+        selected_ids = list(raw_selected)
+        selected_set = set(selected_ids)
+        unknown_selected = [cid for cid in selected_ids if cid not in auto_by_id]
+        if unknown_selected:
+            raise ContractError(f"manifest.selected_case_ids references non-auto or missing case(s): {unknown_selected}")
+        expected_sel_digest = hashlib.sha256(
+            json.dumps(selected_ids, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if manifest["selection_digest"] != expected_sel_digest:
+            raise ContractError("manifest.selection_digest does not match manifest.selected_case_ids")
+        for case in cases:
+            if case["mode"] == "manual" and case["status"] != "not_run":
+                raise ContractError(f"manual case '{case['id']}' must have status 'not_run' in automated manifest")
+            if case["mode"] == "auto" and case["id"] not in selected_set and case["status"] != "not_run":
+                raise ContractError(
+                    f"unselected auto case '{case['id']}' must have status 'not_run', got '{case['status']}'"
+                )
+        selected_cases = [auto_by_id[cid] for cid in selected_ids]
+        expected_status = _expected_run_status(selected_cases)
+        if manifest["run_status"] == "passed" and expected_status != "passed":
+            raise ContractError(
+                f"manifest.run_status='passed' contradicts selected case outcomes (expected '{expected_status}')"
+            )
+    else:
+        selected_ids = [case["id"] for case in automatic]
+        selected_set = set(selected_ids)
+        selected_cases = list(automatic)
+
+    coverage_scope = manifest.get("coverage_scope")
+    if coverage_scope is not None:
+        if not choice(coverage_scope, COVERAGE_SCOPES):
+            raise ContractError("manifest.coverage_scope must be 'full_requirement' or 'selected_only'")
+    else:
+        coverage_scope = "full_requirement" if has_selected_list else "selected_only"
+
     counts = Counter(case["status"] for case in automatic)
-    completed = sum(counts[status] for status in DONE)
-    verified = sum(case["status"] == "passed" and not case["missing_evidence"] for case in automatic)
-    unresolved = sum(counts[status] for status in {"blocked", "unknown", "canceled", "interrupted"})
-    missing = sum(bool(case["missing_evidence"]) for case in automatic)
-    return {**{key: manifest[key] for key in BINDINGS}, "cases": cases,
-            "complete": manifest["run_status"] in DONE and not unresolved and not missing,
-            "metrics": {"total": len(cases), "automatic": len(automatic), "manual": len(cases) - len(automatic),
-                        "completed": completed, "verified_passed": verified, "strict_pass_rate": verified / completed if completed else None,
-                        "execution_coverage": completed / len(automatic) if automatic else None,
-                        "confirmed_defects": sum(case["defect_confirmed"] or case.get("defect_label") == "confirmed_defect"
-                                                 for case in automatic),
-                        "pending_defects": sum(case.get("defect_label") == "pending_confirmation" for case in automatic),
-                        "missing_evidence_cases": missing, "status_counts": dict(sorted(counts.items()))}}
+    selected_counts = Counter(case["status"] for case in selected_cases)
+    completed = sum(selected_counts[status] for status in DONE)
+    executed = sum(selected_counts[status] for status in {"passed", "failed", "flaky"})
+    verified = sum(case["status"] == "passed" and not case["missing_evidence"] for case in selected_cases)
+    if has_selected_list:
+        selected_unresolved = sum(1 for case in selected_cases if case["status"] not in DONE)
+    else:
+        selected_unresolved = sum(counts[status] for status in {"blocked", "unknown", "canceled", "interrupted"})
+    missing = sum(bool(case["missing_evidence"]) for case in selected_cases)
+    full_auto_coverage = (
+        (bool(automatic) and executed == len(automatic))
+        if coverage_scope == "full_requirement"
+        else None
+    )
+
+    out = {
+        **{key: manifest[key] for key in BINDINGS},
+        "coverage_scope": coverage_scope,
+        "cases": cases,
+        "complete": manifest["run_status"] in DONE and not selected_unresolved and not missing,
+        "metrics": {
+            "total": len(cases),
+            "automatic": len(automatic),
+            "manual": len(cases) - len(automatic),
+            "selected": len(selected_cases),
+            "unselected_auto": len(automatic) - len(selected_cases),
+            "completed": completed,
+            "executed": executed,
+            "verified_passed": verified,
+            "strict_pass_rate": verified / completed if completed else None,
+            "execution_coverage": completed / len(automatic) if automatic else None,
+            "full_auto_coverage": full_auto_coverage,
+            "confirmed_defects": sum(case["defect_confirmed"] or case.get("defect_label") == "confirmed_defect"
+                                     for case in selected_cases),
+            "pending_defects": sum(case.get("defect_label") == "pending_confirmation" for case in selected_cases),
+            "missing_evidence_cases": missing,
+            "status_counts": dict(sorted(counts.items())),
+        },
+    }
+    if has_selected_list:
+        out["selected_case_ids"] = selected_ids
+    return out
 
 
 def render_case(case):
@@ -231,7 +336,13 @@ def render_html(report):
     metrics = report["metrics"]
     rate = metrics["strict_pass_rate"]
     percent = f"{rate:.1%}" if rate is not None else "无已完成用例"
-    completion = "证据完整" if report["complete"] else "证据不完整"
+    cov = metrics.get("execution_coverage")
+    cov_percent = f"{cov:.1%}" if cov is not None else "未知"
+    scope = report.get("coverage_scope", "selected_only")
+    scope_label = "全需求视图" if scope == "full_requirement" else "仅本批选跑视图"
+    completion = "本批证据完整" if report["complete"] else "本批证据不完整"
+    selected_count = metrics.get("selected", metrics["automatic"])
+    unselected_auto = metrics.get("unselected_auto", 0)
     identity = "".join(f"<dt>{title}</dt><dd>{escape(report[key])}</dd>" for key, title in (
         ("requirement_id", "需求"), ("case_revision", "用例修订"), ("run_id", "运行"),
         ("version_id", "发布版本"), ("digest", "制品摘要"), ("selection_digest", "选跑摘要"),
@@ -245,8 +356,9 @@ def render_html(report):
             ".badge{display:inline-block;padding:.1rem .55rem;border-radius:.4rem}"
             ".confirmed{background:#fee4e2;color:#8b2020}.pending{background:#fef0c7;color:#6e4400}"
             "summary{cursor:pointer}</style></head><body><main><h1>移动端测试报告</h1>"
-            f"<p>{completion} · 严格通过率 {percent} · 已完成 {metrics['completed']} 条</p>"
-            f"<p>自动化 {metrics['automatic']} 条 · 人工 {metrics['manual']} 条 · 真实缺陷 {metrics['confirmed_defects']} 项"
+            f"<p>{completion} · 严格通过率 {percent} · 本批已完成 {metrics['completed']}/{selected_count} 条</p>"
+            f"<p>覆盖范围：{scope_label} · 自动化覆盖率 {cov_percent}（已完成 {metrics['completed']}/{metrics['automatic']}，未选跑 {unselected_auto}）"
+            f" · 人工 {metrics['manual']} 条 · 真实缺陷 {metrics['confirmed_defects']} 项"
             f" · 待确认缺陷 {metrics['pending_defects']} 项</p>"
             f"<dl>{identity}</dl><h2>逐用例结果</h2>{body}</main></body></html>\n")
 

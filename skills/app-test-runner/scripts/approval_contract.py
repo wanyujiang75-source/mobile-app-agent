@@ -232,6 +232,7 @@ def load_review_manifest(
     review_path: Path,
     *,
     cases_path: Path | None = None,
+    expected_cases_digest: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     doc, review_digest = read_bounded_json(review_path, "review manifest")
     if not isinstance(doc, dict) or doc.get("schema") != REVIEW_MANIFEST_SCHEMA:
@@ -239,7 +240,12 @@ def load_review_manifest(
     cases_digest = str(doc.get("cases_digest") or "")
     if not DIGEST_RE.fullmatch(cases_digest):
         raise ApprovalContractError("review manifest cases_digest must be a 64-char sha256 hex digest")
-    if cases_path is not None:
+    if expected_cases_digest is not None:
+        if cases_digest != expected_cases_digest:
+            raise ApprovalContractError(
+                "review manifest cases_digest does not match current cases.json; re-run lint_cases.py and re-confirm"
+            )
+    elif cases_path is not None:
         actual_cases_digest = compute_file_digest(cases_path, "cases.json")
         if cases_digest != actual_cases_digest:
             raise ApprovalContractError(
@@ -341,19 +347,25 @@ def verify_approval(
             f"case(s) {unapproved} are NOT in human-approved selected_case_ids; refusing execution"
         )
 
-    # Resolve cases.json path (explicit arg or recorded in approval) and verify digest
+    # Resolve cases.json path (explicit arg or recorded in approval) and verify digest ONCE (no TOCTOU double-read)
     effective_cases_path = cases_path
     if effective_cases_path is None and doc.get("cases_path"):
         cand = Path(str(doc["cases_path"]))
         if not cand.is_absolute():
             cand = (resolved_approval.parent / cand).resolve()
         effective_cases_path = cand
+    frozen_cases_doc: list[dict[str, Any]] | None = None
+    verified_cases_digest: str | None = None
     if effective_cases_path is not None:
-        actual_cases_digest = compute_file_digest(effective_cases_path, "cases.json")
+        parsed_cases, actual_cases_digest = read_bounded_json(effective_cases_path, "cases.json")
         if cases_digest != actual_cases_digest:
             raise ApprovalContractError(
                 "cases.json changed after human approval (cases_digest mismatch); re-confirm revised cases first"
             )
+        if not isinstance(parsed_cases, list):
+            raise ApprovalContractError("cases.json root must be a JSON array")
+        frozen_cases_doc = parsed_cases
+        verified_cases_digest = actual_cases_digest
 
     # Resolve review-manifest.json (MANDATORY for formal execution verification)
     effective_review_path = review_path
@@ -367,7 +379,10 @@ def verify_approval(
             "review-manifest.json is required to verify approval (missing --review and approval.review_manifest_path)"
         )
 
-    review_doc, actual_review_digest = load_review_manifest(effective_review_path, cases_path=effective_cases_path)
+    review_doc, actual_review_digest = load_review_manifest(
+        effective_review_path,
+        expected_cases_digest=verified_cases_digest,
+    )
     if review_doc["cases_digest"] != cases_digest:
         raise ApprovalContractError("approval.cases_digest does not match review manifest cases_digest")
     if expected_review_digest != actual_review_digest:
@@ -457,8 +472,11 @@ def verify_approval(
         "approval_digest": approval_digest,
         "cases_digest": cases_digest,
         "review_digest": actual_review_digest,
+        "approved_case_ids": list(selected),
         "selected_case_ids": list(selected),
+        "requested_case_ids": list(requested_case_ids),
         "confirmed_preconditions": sorted(confirmed_pre),
+        "cases_doc": frozen_cases_doc,
     }
 
 
@@ -488,7 +506,7 @@ def create_approval_receipt(
     resolved_cases = cases_path.expanduser().resolve()
     resolved_review = review_path.expanduser().resolve()
     _, cases_digest = read_bounded_json(resolved_cases, "cases.json")
-    review_doc, review_digest = load_review_manifest(resolved_review, cases_path=resolved_cases)
+    review_doc, review_digest = load_review_manifest(resolved_review, expected_cases_digest=cases_digest)
     if review_doc.get("global_blockers"):
         raise ApprovalContractError(
             f"cannot create approval while review manifest has unresolved global blocker(s): {review_doc['global_blockers']}"

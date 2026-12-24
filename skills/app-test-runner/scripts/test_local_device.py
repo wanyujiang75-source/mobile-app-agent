@@ -1,5 +1,6 @@
 """Offline CLI tests: simulate device tools, but use real flows, PNGs and reports."""
 
+import argparse
 import base64
 from contextlib import redirect_stderr, redirect_stdout
 import io
@@ -311,12 +312,18 @@ class ExecutionTests(unittest.TestCase):
             sessions.setdefault(session, []).append(cmd)
         self.assertEqual(len(sessions), 2)
         devices = set()
+        state_dirs = set()
         for cmds in sessions.values():
             self.assertEqual([cmd[1] for cmd in cmds], ["open", "replay", "screenshot"] * 2 + ["close"])
+            worker_dirs = {cmd[cmd.index("--state-dir") + 1] for cmd in cmds}
+            self.assertEqual(len(worker_dirs), 1)
+            state_dirs.update(worker_dirs)
             selectors = {cmd[cmd.index("--udid") + 1] for cmd in cmds if "--udid" in cmd}
             self.assertEqual(len(selectors), 1)
             devices.update(selectors)
         self.assertEqual(devices, {"D1", "D2"})
+        self.assertEqual(len(state_dirs), 2)
+        self.assertTrue(all(not Path(directory).exists() for directory in state_dirs))
 
     def test_lost_session_does_not_poison_the_next_case(self):
         self.flow("A.yaml")
@@ -347,12 +354,14 @@ class ExecutionTests(unittest.TestCase):
 
     def test_native_ad_uses_replay_state_dir_for_screenshot_and_close(self):
         self.flow("A.ad")
-        state_dir = "/tmp/agent-device-replay-daemon-abc123"
+        state_dir = self.enterContext(tempfile.TemporaryDirectory(prefix="agent-device-replay-daemon-"))
+        session_id = device.uuid4()
         self.replays = [device.CmdOut(0, json.dumps({
             "success": True,
-            "data": {"hint": f"pass --state-dir {state_dir} --session X on your next command"},
+            "data": {"hint": f"pass --state-dir {state_dir} --session mobile-{session_id.hex} on your next command"},
         }), "")]
-        _, cases = self.suite()
+        with patch.object(device, "uuid4", return_value=session_id):
+            _, cases = self.suite()
         self.assertEqual(cases[0]["status"], "passed")
         cmds = self.commands()
         self.assertEqual([c[1] for c in cmds], ["replay", "screenshot", "close"])
@@ -489,6 +498,235 @@ class ExecutionTests(unittest.TestCase):
         _, cases = self.suite(expected=1)
         self.assertEqual(cases[0]["status"], "error")
         self.assertNotIn("defect_label", cases[0])
+
+
+class WorkerOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.flow = self.root / "flow.yaml"
+        self.flow.write_bytes(b"appId: com.example\n---\n- assertVisible: Home\n")
+        self.tools = {"agent_device": "agent-device", "adb": "adb", "xcrun": "xcrun"}
+        self.restore = self.enterContext(patch.object(device, "_restore_android_device_state"))
+
+    def worker(self, platform="ios", serial="D1"):
+        worker = device._DeviceWorker(self.tools, argparse.Namespace(platform=platform, app_id="com.example"), serial)
+        return worker
+
+    def test_yaml_reuses_explicit_worker_state_dir_on_both_platforms(self):
+        original = self.flow.read_bytes()
+        digest = approval_contract.compute_flow_bundle_digest(self.flow)
+        for platform in ("ios", "android"):
+            with self.subTest(platform=platform):
+                worker = self.worker(platform)
+                self.assertEqual(worker.state_dir, "")
+
+                def simulate(cmd, timeout=15):
+                    directory = Path(cmd[cmd.index("--state-dir") + 1])
+                    self.assertTrue(directory.is_dir(), cmd)
+                    if cmd[1] == "screenshot":
+                        Path(cmd[2]).write_bytes(PNG)
+                    return OK
+
+                with patch.object(device, "run_text", side_effect=simulate) as run:
+                    try:
+                        for attempt in (1, 2):
+                            result = worker.agent_attempt(self.flow, self.root, attempt)
+                            self.assertEqual(result["status"], "passed")
+                            self.assertEqual(base64.b64decode(result["screenshot"]), PNG)
+                        directory = Path(worker.state_dir)
+                        self.assertTrue(directory.is_dir())
+                    finally:
+                        worker.close()
+                    commands = [c.args[0] for c in run.call_args_list]
+                self.assertEqual([c[1] for c in commands], ["open", "replay", "screenshot"] * 2 + ["close"])
+                self.assertEqual({c[c.index("--state-dir") + 1] for c in commands}, {str(directory)})
+                self.assertEqual(len({c[c.index("--session") + 1] for c in commands}), 1)
+                for cmd in commands:
+                    if cmd[1] == "replay":
+                        self.assertIn("--maestro", cmd)
+                        self.assertNotIn("--keep-session", cmd)
+                        self.assertEqual(cmd[2], str(self.flow))
+                self.assertFalse(directory.exists())
+                self.assertEqual(worker.state_dir, "")
+                self.assertEqual(self.flow.read_bytes(), original)
+                self.assertEqual(approval_contract.compute_flow_bundle_digest(self.flow), digest)
+
+    def test_foreign_or_live_claim_never_closes_or_retries(self):
+        worker = self.worker()
+        worker.session = "mobile-" + "a" * 32
+        worker.state_dir = str(self.root / "owned")
+        Path(worker.state_dir).mkdir()
+        foreign = "mobile-" + "b" * 32
+        cmd = ["agent-device", "open", "--session", worker.session, "--state-dir", worker.state_dir]
+        for reply in (
+            failure("DEVICE_IN_USE", f'Device is already in use by session "{foreign}".'),
+            failure("DEVICE_IN_USE", f'Device is already in use by session "{worker.session}".',
+                    reason="DEVICE_CLAIM_LIVE_OWNER"),
+            failure("DEVICE_CLAIM_LIVE_OWNER", f'Session "{worker.session}" has a live owner.'),
+            failure("DEVICE_IN_USE", "Device already claimed.", hint=f'Close session "{worker.session}".'),
+            failure("DEVICE_IN_USE", f'Device is already in use by session "{foreign}".',
+                    hint=f'Close session "{worker.session}".'),
+        ):
+            with self.subTest(reply=reply), patch.object(device, "run_text", return_value=reply) as run:
+                result, error = worker._retry_if_orphan_claim("agent-device", cmd, worker.session, timeout=8)
+                self.assertEqual(result, reply)
+                self.assertEqual(error, device._agent_error(reply))
+                run.assert_called_once_with(cmd, timeout=8)
+
+        with patch.object(device, "run_text") as run:
+            worker._close_agent_session(foreign, state_dir=worker.state_dir)
+            worker._close_agent_session(worker.session, state_dir=str(self.root / "foreign"))
+            run.assert_not_called()
+
+    def test_only_own_orphan_session_can_be_closed_and_retried_once(self):
+        worker = self.worker()
+        worker.session = "mobile-" + "a" * 32
+        worker.state_dir = str(self.root / "owned")
+        Path(worker.state_dir).mkdir()
+        session = worker.session
+        cmd = ["agent-device", "open", "--session", session, "--state-dir", worker.state_dir]
+        reply = failure("DEVICE_IN_USE", f'Device is already in use by session "{session}".')
+        with patch.object(device, "run_text", side_effect=[reply, OK, reply]) as run:
+            result, error = worker._retry_if_orphan_claim("agent-device", cmd, session, timeout=8)
+        self.assertEqual(result, reply)
+        self.assertIn("DEVICE_IN_USE", error)
+        self.assertEqual(worker.session, session)
+        self.assertEqual(run.call_args_list, [
+            call(cmd, timeout=8),
+            call(["agent-device", "close", "--state-dir", worker.state_dir, "--session", session, "--json"], timeout=20.0),
+            call(cmd, timeout=8),
+        ])
+
+    def test_claim_failure_during_replay_does_not_capture_foreign_evidence(self):
+        worker = self.worker()
+        reply = failure("DEVICE_IN_USE", 'Device already claimed by another daemon.',
+                        reason="DEVICE_CLAIM_LIVE_OWNER")
+        with patch.object(device, "run_text", side_effect=[OK, reply, OK]) as run:
+            try:
+                result = worker.agent_attempt(self.flow, self.root, 1)
+            finally:
+                worker.close()
+        self.assertEqual(result["status"], "error")
+        self.assertIn("DEVICE_CLAIM_LIVE_OWNER", result["log"])
+        self.assertEqual(result["screenshot"], "")
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["open", "replay", "close"])
+
+    def test_native_replay_never_uses_unvalidated_state_dir(self):
+        native = self.root / "flow.ad"
+        native.write_text("snapshot\n", encoding="utf-8")
+        worker = self.worker()
+        foreign = self.root / "foreign"
+        foreign.mkdir()
+
+        def simulate(cmd, timeout=15):
+            if cmd[1] == "replay":
+                session = cmd[cmd.index("--session") + 1]
+                return device.CmdOut(0, json.dumps({
+                    "success": True, "data": {"hint": f"pass --state-dir {foreign} --session {session}"},
+                }), "")
+            if cmd[1] == "screenshot":
+                Path(cmd[2]).write_bytes(PNG)
+            return OK
+
+        with patch.object(device, "run_text", side_effect=simulate) as run:
+            result = worker.agent_attempt(native, self.root, 1)
+            worker.close()
+        self.assertEqual(result["status"], "passed")
+        commands = [c.args[0] for c in run.call_args_list]
+        self.assertEqual([c[1] for c in commands], ["replay", "screenshot", "close"])
+        directories = {c[c.index("--state-dir") + 1] for c in commands}
+        self.assertEqual(len(directories), 1)
+        self.assertNotIn(str(foreign), directories)
+        self.assertFalse(Path(directories.pop()).exists())
+        self.assertTrue(foreign.is_dir())
+
+
+class SimulatorScreenshotTests(unittest.TestCase):
+    BOOTED = "A1111111-1111-1111-1111-111111111111"
+    SHUTDOWN = "B2222222-2222-2222-2222-222222222222"
+    PHYSICAL = "00008101-0012345678901234"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "shot.png"
+        self.scaled = self.root / "shot.scaled.png"
+        self.list_result = device.CmdOut(0, json.dumps({"devices": {
+            "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+                {"name": "iPhone", "udid": self.BOOTED, "state": "Booted", "isAvailable": True},
+                {"name": "Other iPhone", "udid": self.SHUTDOWN, "state": "Shutdown", "isAvailable": True},
+            ],
+        }}), "")
+        self.capture = PNG
+        self.capture_result = device.CmdOut(0, "", "")
+
+    def worker(self, serial):
+        return device._DeviceWorker(
+            {"agent_device": "agent-device", "xcrun": "xcrun"},
+            argparse.Namespace(platform="ios", app_id="com.example"), serial,
+        )
+
+    def simulate(self, cmd, timeout=15):
+        if cmd[0] == "agent-device":
+            if cmd[1] == "screenshot":
+                return failure("SCREENSHOT_ERROR", "capture unavailable")
+            return OK
+        if cmd[:4] == ["xcrun", "simctl", "list", "devices"]:
+            return self.list_result
+        if cmd[:3] == ["xcrun", "simctl", "io"]:
+            self.assertEqual(cmd[3:5], [self.BOOTED, "screenshot"])
+            if self.capture is not None:
+                Path(cmd[5]).write_bytes(self.capture)
+            return self.capture_result
+        if cmd[0] == "sips":
+            self.assertIn("--out", cmd)
+            self.assertNotEqual(cmd[cmd.index("--out") - 1], cmd[-1])
+            Path(cmd[-1]).write_bytes(PNG)
+            return device.CmdOut(0, "", "")
+        self.fail(f"unexpected command: {cmd}")
+
+    def test_fallback_is_only_for_exact_booted_simulator(self):
+        for serial in (self.BOOTED, self.SHUTDOWN, self.PHYSICAL, "booted", self.BOOTED.lower()):
+            with self.subTest(serial=serial), patch.object(device, "run_text", side_effect=self.simulate) as run:
+                worker = self.worker(serial)
+                if serial == self.BOOTED:
+                    self.assertEqual(base64.b64decode(worker._screenshot(self.path)), PNG)
+                    self.assertEqual(self.path.read_bytes(), PNG)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "SCREENSHOT_ERROR"):
+                        worker._screenshot(self.path)
+                captures = [c.args[0] for c in run.call_args_list if c.args[0][:3] == ["xcrun", "simctl", "io"]]
+                self.assertEqual(len(captures), int(serial == self.BOOTED))
+
+    def test_oversized_simulator_capture_uses_derived_evidence_path(self):
+        self.capture = PNG + b"x" * device.MAX_SCREENSHOT_BYTES
+        worker = self.worker(self.BOOTED)
+        flow = self.root / "flow.yaml"
+        flow.write_text("---\n- assertVisible: Home\n", encoding="utf-8")
+        with patch.object(device, "run_text", side_effect=self.simulate):
+            try:
+                result = worker.agent_attempt(flow, self.root, 1)
+            finally:
+                worker.close()
+        original = self.root / "attempt-1" / "agent-device.png"
+        scaled = original.with_name("agent-device.scaled.png")
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(original.read_bytes(), self.capture)
+        self.assertEqual(scaled.read_bytes(), PNG)
+        self.assertEqual(result["screenshot_path"], str(scaled))
+        self.assertEqual(base64.b64decode(result["screenshot"]), PNG)
+
+    def test_simctl_failure_or_missing_fresh_file_is_not_evidence(self):
+        for capture, reply in (
+            (PNG, device.CmdOut(1, "", "simulator disconnected")),
+            (None, device.CmdOut(0, "", "")),
+        ):
+            with self.subTest(capture=capture, reply=reply):
+                self.path.write_bytes(PNG)
+                self.capture = capture
+                self.capture_result = reply
+                with patch.object(device, "run_text", side_effect=self.simulate):
+                    with self.assertRaisesRegex(RuntimeError, "simctl screenshot failed"):
+                        self.worker(self.BOOTED)._screenshot(self.path)
 
 
 class Tier2LimitContractTests(unittest.TestCase):

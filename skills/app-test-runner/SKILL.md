@@ -50,9 +50,11 @@ python3 "$RUNNER" run-flow --engine auto --approval ./approval.json --cases ./ca
 
 - 两条命令均支持 `--engine auto|agent-device|legacy`。本地 Python 命令在两个平台均用 `--serial`。套件按文件名排序发现 `.yaml`、`.yml`（及兼容的 `.ad`），也可改用 `--suite suite.json` 指定顺序；同一需求每批 1–100 条唯一用例 ID，增量写入 `manifest.json`。
 - **`auto` 平台智能路由（默认）**：
-  - **Android `.yaml`**：本机已装 Maestro 2.12.1 时默认直走 **`legacy`（Maestro + `--no-reinstall-driver`）**（实测批量回放更快，且原生支持 `setAirplaneMode` / `setOrientation` 等完整语法）；若未装 Maestro 则自动改走 `agent-device --maestro`。
-  - **iOS `.yaml`**：默认优先走 **`agent-device --maestro`**（单设备整轮共享 1 个常驻会话，无需预启动 WDA）；缺少插件、包含设备状态命令或回放遇不支持的语法时，自动单条回退 `legacy` WDA 并记 `[engine-fallback: agent-device -> legacy]`。真实断言失败不换引擎。
+  - **Android `.yaml`**：本机已装 Maestro 2.12.1 时默认直走 **`legacy`（Maestro + `--no-reinstall-driver`）**（实测批量回放更快，且原生支持 `setAirplaneMode` / `setOrientation` 等完整语法）；若未装 Maestro 则自动改走 `agent-device --maestro`（采用 worker 自有 `--state-dir` 共享单 daemon）。
+  - **iOS `.yaml`**：默认优先走 **`agent-device --maestro`**（每个设备 worker 创建并持有独立 `--state-dir`，在 `open --relaunch`、`replay --maestro`、`screenshot`、`close` 中全程复用同一常驻 daemon，避免 `agent-device 0.22.8` 默认隔离 daemon 导致的 `DEVICE_CLAIM_LIVE_OWNER` / `SESSION_NOT_FOUND`，无需在每个 YAML 中强写 `launchApp`，也无需预启动 WDA）；缺少插件、包含设备状态命令或回放遇不支持的语法时，自动单条回退 `legacy` WDA 并记 `[engine-fallback: agent-device -> legacy]`。真实断言失败不换引擎。
   - **`.ad`（可选兼容）**：必须有 `agent-device` + `@agent-device/replay`，不自动回退。
+  - **租约安全与模拟器截图兜底**：仅回收本 worker 自有会话，遇到 `DEVICE_CLAIM_LIVE_OWNER` 或外部会话占用时直接报错停止，严禁误杀其他任务；iOS 上 `agent-device screenshot` 失败时，仅对精确匹配 `ios_probe.list_ios_simulators()` 的本地 Booted Simulator UDID 启用 `xcrun simctl io <udid> screenshot` 兜底（超 2 MiB 时以 `sips` 输出独立派生图并保留原图），物理真机不触发 `simctl`。
+  - **Flutter iOS 26.2 探索提示**：若部分局部容器首元素同时暴露 `0,0,全屏` `Other` 包装节点与真实子控件，Maestro `.yaml` 可通过空间相对约束（`leftOf`/`rightOf`/`above`/`below`）精准锁定真实控件，避免误点屏幕中央。
 - **强制引擎**：显式传 `--engine agent-device` 可在 Android/iOS 均强制走 `agent-device`（不自动回退）；传 `--engine legacy` 强制走 Maestro / WDA。查看 `run-suite` 的 `engines_used` 或 `run-flow` 的 `result.engine` 确认实际路径。
 - **并发护栏**：仅对只读/无状态用例或不同账号的多台设备可传 `--serials id1,id2`；同账号写数据场景严禁并发分片。
 
