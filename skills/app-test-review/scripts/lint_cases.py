@@ -73,6 +73,8 @@ EXCEPTION_COVERAGE_HINTS = re.compile(
     re.IGNORECASE,
 )
 
+MIN_DESCRIPTIVE_TITLE_CHARS = 10
+MODULE_PREFIX_RE = re.compile(r"^(?:【[^】]+】|\[[^\]]+\])\s*")
 MAX_RECOMMENDED_CASES = 80
 MAX_HARD_CASES = 100
 VALID_PRIORITIES = ("P0", "P1", "P2", "P3")
@@ -153,6 +155,16 @@ def lint_cases(
 
         if mode == "auto":
             auto_indices.append(idx)
+
+        # 0. Descriptive title check (readable when folded in XMind/review lists)
+        core_title = MODULE_PREFIX_RE.sub("", title).strip()
+        if core_title and len(core_title) < MIN_DESCRIPTIVE_TITLE_CHARS:
+            findings.append({
+                "severity": "warning",
+                "code": "terse_title",
+                "case_id": cid,
+                "message": f"用例标题过于简略（核心仅 {len(core_title)} 字：“{core_title}”），建议补充「入口/场景 + 关键操作 + 核心预期」（18–55 字）便于折叠态直接审阅",
+            })
 
         combined_parts = [title]
         for s_idx, step in enumerate(steps):

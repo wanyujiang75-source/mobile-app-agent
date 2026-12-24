@@ -116,6 +116,13 @@ class LintCasesPriorityCoverageTests(unittest.TestCase):
         res_diff = mod.lint_cases([c1, c2], ["REQ-001"], profile="smoke")
         self.assertNotIn("suspected_duplicate", {f["code"] for f in res_diff["findings"]})
 
+    def test_terse_title_triggers_warning_while_descriptive_title_passes(self) -> None:
+        short_case = make_case(1, "P0", title="【播放 R13】暂停与续播")
+        long_case = make_case(2, "P1", title="【播放 R13】音频播放页点击暂停后进度停留并支持从原位置续播")
+        res = mod.lint_cases([short_case, long_case], ["REQ-001"], profile="smoke")
+        terse = [f for f in res["findings"] if f["code"] == "terse_title"]
+        self.assertEqual([f["case_id"] for f in terse], ["TC-001"])
+
 
 if __name__ == "__main__":
     unittest.main()
