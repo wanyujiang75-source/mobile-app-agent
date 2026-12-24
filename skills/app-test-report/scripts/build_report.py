@@ -20,8 +20,8 @@ import tempfile
 import zlib
 
 
-MAX_MANIFEST_BYTES = 64 * 1024 * 1024
-MAX_REPORT_CASES = 100
+MAX_MANIFEST_BYTES = 512 * 1024 * 1024
+MAX_REPORT_CASES = None
 MAX_LOG_BYTES = 64 * 1024
 MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
 HTML_PREVIEW_THRESHOLD_BYTES = 220 * 1024
@@ -336,8 +336,9 @@ def build_report(manifest):
             raise ContractError(f"manifest.{key} has an invalid value")
     ui = _validate_optional_manifest_ui(manifest)
     source = manifest["cases"]
-    if not isinstance(source, list) or not 1 <= len(source) <= MAX_REPORT_CASES:
-        raise ContractError(f"manifest.cases must contain 1 to {MAX_REPORT_CASES} cases")
+    if not isinstance(source, list) or not source or (MAX_REPORT_CASES is not None and len(source) > MAX_REPORT_CASES):
+        limit_msg = f"1 to {MAX_REPORT_CASES}" if MAX_REPORT_CASES is not None else "at least 1"
+        raise ContractError(f"manifest.cases must contain {limit_msg} cases")
     cases = [case_result(case, manifest, f"cases[{index}]") for index, case in enumerate(source)]
     if len({case["id"] for case in cases}) != len(cases):
         raise ContractError("manifest.cases contains duplicate case IDs")

@@ -443,39 +443,31 @@ class Tier2LimitContractTests(unittest.TestCase):
         review = load_mod("plugin_lint_cases", "app-test-review/scripts/lint_cases.py")
         report = load_mod("plugin_build_report", "app-test-report/scripts/build_report.py")
 
-        self.assertEqual(design.MAX_CASES, 100)
-        self.assertEqual(design.MAX_JSON_BYTES, 1024 * 1024)
-        self.assertEqual(review.MAX_RECOMMENDED_CASES, 80)
-        self.assertEqual(review.MAX_HARD_CASES, 100)
-        self.assertEqual(report.MAX_REPORT_CASES, 100)
-        self.assertEqual(report.MAX_MANIFEST_BYTES, 64 * 1024 * 1024)
-        self.assertEqual(device.MAX_REPORT_CASES, 100)
-        self.assertEqual(device.MAX_MANIFEST_BYTES, 64 * 1024 * 1024)
+        self.assertIsNone(design.MAX_CASES)
+        self.assertEqual(design.MAX_JSON_BYTES, 16 * 1024 * 1024)
+        self.assertIsNone(review.MAX_RECOMMENDED_CASES)
+        self.assertIsNone(review.MAX_HARD_CASES)
+        self.assertIsNone(report.MAX_REPORT_CASES)
+        self.assertEqual(report.MAX_MANIFEST_BYTES, 512 * 1024 * 1024)
+        self.assertIsNone(device.MAX_REPORT_CASES)
+        self.assertEqual(device.MAX_MANIFEST_BYTES, 512 * 1024 * 1024)
 
         sample = [
             {
                 "id": f"TC-{i:03d}",
-                "title": f"检查列表项 {i}",
+                "title": f"在模块{i}页面点击对应入口并验证结果卡片展示正常状态",
                 "priority": "P1",
                 "mode": "auto",
                 "requirement_ids": ["REQ-001"],
                 "steps": [{"action": f"点击入口 {i}", "expected": f"展示页面 {i} 标题"}],
             }
-            for i in range(1, 102)
+            for i in range(1, 151)
         ]
-        self.assertEqual(len(design.validate_cases(sample[:100], ["REQ-001"])), 100)
-        with self.assertRaisesRegex(design.ContractError, "1 to 100"):
-            design.validate_cases(sample, ["REQ-001"])
+        self.assertEqual(len(design.validate_cases(sample, ["REQ-001"])), 150)
 
-        lint_80 = review.lint_cases(sample[:80], ["REQ-001"])
-        self.assertEqual(lint_80["high_count"], 0)
-        self.assertFalse(any(f["code"] == "bloat_risk" for f in lint_80["findings"]))
-        lint_81 = review.lint_cases(sample[:81], ["REQ-001"])
-        self.assertEqual(lint_81["high_count"], 0)
-        self.assertTrue(any(f["code"] == "bloat_risk" for f in lint_81["findings"]))
-        lint_101 = review.lint_cases(sample, ["REQ-001"])
-        self.assertGreater(lint_101["high_count"], 0)
-        self.assertTrue(any(f["code"] == "exceeds_contract_limit" for f in lint_101["findings"]))
+        lint_150 = review.lint_cases(sample, ["REQ-001"])
+        self.assertEqual(lint_150["high_count"], 0)
+        self.assertFalse(any(f["code"] in {"bloat_risk", "exceeds_contract_limit"} for f in lint_150["findings"]))
 
         manifest_base = {
             "project_id": "proj-1",
@@ -502,13 +494,11 @@ class Tier2LimitContractTests(unittest.TestCase):
                 "log": "ok",
                 "screenshot": png_b64,
             }
-            for i in range(1, 102)
+            for i in range(1, 151)
         ]
-        built = report.build_report({**manifest_base, "cases": report_cases[:100]})
-        self.assertEqual(built["metrics"]["total"], 100)
+        built = report.build_report({**manifest_base, "cases": report_cases})
+        self.assertEqual(built["metrics"]["total"], 150)
         self.assertTrue(built["complete"])
-        with self.assertRaisesRegex(report.ContractError, "1 to 100"):
-            report.build_report({**manifest_base, "cases": report_cases})
 
 
 if __name__ == "__main__":

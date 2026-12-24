@@ -75,8 +75,8 @@ EXCEPTION_COVERAGE_HINTS = re.compile(
 
 MIN_DESCRIPTIVE_TITLE_CHARS = 10
 MODULE_PREFIX_RE = re.compile(r"^(?:【[^】]+】|\[[^\]]+\])\s*")
-MAX_RECOMMENDED_CASES = 80
-MAX_HARD_CASES = 100
+MAX_RECOMMENDED_CASES = None
+MAX_HARD_CASES = None
 VALID_PRIORITIES = ("P0", "P1", "P2", "P3")
 VALID_PROFILES = ("regular", "smoke", "admission")
 
@@ -355,15 +355,15 @@ def lint_cases(
                 "message": f"P0 占比过高（{p0_cnt}/{total}，{p0_cnt / total:.0%}，建议 ≤ 45%），疑似未充分展开 P1/P2 或将 P1/P2 全标成 P0，请按模块分层补齐",
             })
 
-    # 8. Bloat guard
-    if len(cases) > MAX_HARD_CASES:
+    # 8. Optional bloat guard (disabled when unlimited)
+    if MAX_HARD_CASES is not None and len(cases) > MAX_HARD_CASES:
         findings.append({
             "severity": "high",
             "code": "exceeds_contract_limit",
             "case_id": "*",
             "message": f"用例总数 {len(cases)} 超过契约上限 {MAX_HARD_CASES} 条，必须精简合并",
         })
-    elif len(cases) > MAX_RECOMMENDED_CASES:
+    elif MAX_RECOMMENDED_CASES is not None and len(cases) > MAX_RECOMMENDED_CASES:
         findings.append({
             "severity": "warning",
             "code": "bloat_risk",

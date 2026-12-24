@@ -116,4 +116,4 @@ python3 ~/.codex/skills/app-test-report/scripts/build_report.py ./artifacts/suit
 
 直接调用 agent-device 时，iOS 用 `--platform ios --udid "$UDID"`；Python 执行器则用 `--platform ios --serial "$UDID"`。仅 legacy iOS 需要 WDA。录制、导出 YAML 和 legacy 探查示例见 [app-test-runner](skills/app-test-runner/SKILL.md)。
 
-每份报告限同一需求下 1–100 个唯一用例 ID，单张 PNG 不超过 2 MiB，含截图的清单不超过 64 MiB。截图较大时请分批执行；不要把同名的录制文件和导出的 YAML 放在同一套件目录。禁止清除应用数据；同账号写入场景禁止用 `--serials` 并发。
+每份报告不限用例条数（同一需求下唯一用例 ID），单张 PNG 超 2 MiB 自动派生缩图，清单安全上限 512 MiB。不要把同名的录制文件和导出的 YAML 放在同一套件目录。禁止清除应用数据；同账号写入场景禁止用 `--serials` 并发。

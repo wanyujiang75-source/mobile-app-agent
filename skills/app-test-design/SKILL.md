@@ -37,9 +37,9 @@ python3 <本技能目录>/scripts/fetch_feishu_prd.py "<FEISHU_URL>" --out-dir .
    - **每个模块三层展开**（`regular` 档）：逐模块覆盖 **P0 核心主链路**、**P1 主要功能与边界/异常/冷启持久化/多入口**、**P2 交互容错/弱网断网/连点防重/长页布局/多语言/小组件**（不设 P3；埋点默认跳过）。
 5. **两个及以上独立模块必须按模块分片生成（打破单次输出惰性）**：
    - 主代理先完成来源阅读与规则账本，再按功能模块切分有界规则，**按模块分别编写（或并行子代理分别编写）独立的 `cases_<module>.json`**（每个分片严格遵守下方 6 字段契约，禁止跨模块省略或偷懒压缩）；
-   - 单模块需求可直接编写 `cases.json`。若合并总数超过 100 条契约上限，按功能模块拆分为多个独立 `cases_batch_*.json` 交付。
+   - 单模块需求可直接编写 `cases.json`。不设用例总条数硬上限，按真实需求风险自然展开。
 6. **合并、去重与语义审校**：
-   - 用 `scripts/merge_cases.py` 确定性合并全部 `cases_*.json`、复用 `validate_cases.py` 严格校验 6 字段格式、合并完全结构重复项（自动保留最高优先级并合并 `requirement_ids`）并统一顺延编号为 `TC-001..TC-N`（上限 100 条）：
+   - 用 `scripts/merge_cases.py` 确定性合并全部 `cases_*.json`、复用 `validate_cases.py` 严格校验 6 字段格式、合并完全结构重复项（自动保留最高优先级并合并 `requirement_ids`）并统一顺延编号为 `TC-001..TC-N`（不设条数上限）：
      ```bash
      python3 <本技能目录>/scripts/merge_cases.py ./shards/cases_*.json -o cases.json
      ```
@@ -52,7 +52,7 @@ python3 <本技能目录>/scripts/fetch_feishu_prd.py "<FEISHU_URL>" --out-dir .
 
 ## 四、`cases.json` 严格 6 字段数据契约（与执行器/报告器完全兼容）
 
-`cases.json` 为 JSON 数组（1–100 条），每条**严格只允许以下 6 个字段**（不允许额外字段）：
+`cases.json` 为非空 JSON 数组（不限条数），每条**严格只允许以下 6 个字段**（不允许额外字段）：
 
 | 字段 | 约束 |
 | --- | --- |

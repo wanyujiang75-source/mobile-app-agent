@@ -131,7 +131,7 @@ def merge_shards(
 
     if not merged:
         raise vc.ContractError("merged result is empty")
-    if len(merged) > vc.MAX_CASES:
+    if vc.MAX_CASES is not None and len(merged) > vc.MAX_CASES:
         raise vc.ContractError(
             f"merged cases count {len(merged)} exceeds contract max {vc.MAX_CASES}; split into batches by module"
         )

@@ -8,8 +8,8 @@ import re
 import sys
 
 
-MAX_JSON_BYTES = 1024 * 1024
-MAX_CASES = 100
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_CASES = None
 MAX_STEPS = 30
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z", re.ASCII)
 PRIORITIES = {"P0", "P1", "P2", "P3"}
@@ -65,8 +65,9 @@ def validate_cases(value, requirement_ids):
     needs = set(requirement_ids)
     if not needs or any(not IDENTIFIER.fullmatch(name) for name in needs):
         raise ContractError("provide valid requirement IDs")
-    if not isinstance(value, list) or not 1 <= len(value) <= MAX_CASES:
-        raise ContractError(f"cases must be a JSON array with 1 to {MAX_CASES} items")
+    if not isinstance(value, list) or not value or (MAX_CASES is not None and len(value) > MAX_CASES):
+        limit_msg = f"1 to {MAX_CASES}" if MAX_CASES is not None else "at least 1"
+        raise ContractError(f"cases must be a JSON array with {limit_msg} items")
     seen, covered = set(), set()
     for index, case in enumerate(value):
         path = f"cases[{index}]"

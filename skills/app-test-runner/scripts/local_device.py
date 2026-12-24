@@ -1554,8 +1554,9 @@ def cmd_run_suite(args) -> int:
         return 2
     if len(set(serials)) != len(serials):
         raise ValueError("each device may appear only once in --serials")
-    if not 1 <= len(items) <= MAX_REPORT_CASES:
-        raise ValueError(f"a report requires 1 to {MAX_REPORT_CASES} flows; split larger suites into batches")
+    if not items or (MAX_REPORT_CASES is not None and len(items) > MAX_REPORT_CASES):
+        limit_msg = f"1 to {MAX_REPORT_CASES}" if MAX_REPORT_CASES is not None else "at least 1"
+        raise ValueError(f"a report requires {limit_msg} flows")
     if not all(identifier(v) for v in (args.project_id, args.requirement_id, args.app_id, *serials)):
         raise ValueError("invalid project, requirement, app or device ID for the report")
 
