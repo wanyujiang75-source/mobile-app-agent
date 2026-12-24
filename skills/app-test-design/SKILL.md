@@ -7,6 +7,18 @@ description: Local mobile test case design and contract validation for Codex. Us
 
 将输入需求（PRD、文档或明确变更点）拆分为可执行、可在设备上直接观察预期的结构化测试用例。至少为每个输入需求 ID 提供一条用例；用户指定选跑范围时保留全量用例并标出执行子集。
 
+## 飞书 PRD 提取（飞书 CLI 首选，不可用自动切换飞书 MCP）
+
+遇到飞书/Lark 文档或知识库链接时，**优先使用本技能自带的 `scripts/fetch_feishu_prd.py` 提取并清洗需求文档**（默认 `--backend auto`：先走官方 `lark-cli`，CLI 缺失或报错时自动兜底切换到本机飞书 MCP，同样清洗画板大 JSON 后落盘），不要直接开浏览器翻页：
+
+```bash
+python3 <本技能目录>/scripts/fetch_feishu_prd.py "<FEISHU_URL>" --out-dir ./prd
+```
+
+- 自动输出 `./prd/prd.md`（正文 Markdown + 内嵌画板/思维导图层级树与 `[删除线/已废弃]` 标记 + 流程图连线）、`./prd/prd-meta.json`（含 `backend` 与 `fallback_reason`）和 `./prd/whiteboards/*.md`。
+- 如需画板预览图，追加 `--download-previews`；如需强制验证或指定通道，可传 `--backend cli` 或 `--backend mcp`。
+- 若脚本内 CLI 与 MCP 均失败但当前会话已挂载 `feishu` MCP 工具，优先用会话内 `feishu` MCP 兜底；个人私有文档无权限时先提示 `lark-cli auth login` 再传 `--as user`。
+
 ## `cases.json` 数据契约
 
 `cases.json` 为 JSON 数组（1–100 条），每条包含以下严格字段（不允许额外字段）：

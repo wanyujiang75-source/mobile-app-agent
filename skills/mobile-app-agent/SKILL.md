@@ -15,6 +15,16 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
 
 ## 高速执行默认工作流
 
+0. **阶段零 · 飞书需求提取（飞书 CLI 首选 → 飞书 MCP 自动兜底，严禁默认开浏览器）**：
+   - 当输入包含飞书/Lark 文档或知识库链接（`feishu.cn` / `larksuite.com`）时，**必须先运行清洗脚本**将正文与内嵌画板/思维导图一键落盘为干净 Markdown，**不得直接启动浏览器翻页**：
+     ```bash
+     python3 "$SKILL_ROOT/../app-test-design/scripts/fetch_feishu_prd.py" "<FEISHU_URL>" --out-dir ./prd
+     ```
+   - **自动兜底链（`--backend auto`）**：
+     1. **首选飞书 CLI（`lark-cli`）**：拉取完整 Markdown 并自动展开所有 `<whiteboard>`（还原思维导图层级、标注 `[删除线/已废弃]`、提取流程图连线与分区；加 `--download-previews` 可同时导出高清画板预览图）。
+     2. **CLI 不可用或执行失败时自动切换到飞书 MCP（`feishu-mcp`）**：脚本会自动复用本机已配置的飞书 MCP（`~/.gemini/config/mcp_config.json`、`~/.codex/config.toml` 或 `~/.config/lark-mcp/config.json`）依次调用 `wiki_v2_space_getNode` → `docx_v1_document_rawContent` → `docx_v1_documentBlock_list` → `board_v1_whiteboardNode_list` 并执行同一套画板清洗；若会话内已挂载 `feishu` MCP 工具，也可直接调用 MCP 兜底。
+     3. **仅当 CLI 与 MCP 均不可用/无文档权限**（个人私有文档先提示用 `lark-cli auth login` 切 `--as user`）或明确需要肉眼核对纯视觉设计稿时，才可回退浏览器。
+
 1. **阶段一 · 用例生成 + 极速 AI 预审 + 人工终审（`$app-test-design` → `$app-test-review`）**：
    - 先按 PRD/需求生成初版 `cases.json` 并运行 `validate_cases.py`；
    - **立即执行 `$app-test-review` 极速单轮 AI 预审**：先用 `lint_cases.py`（< 0.1s）扫出模糊断言、假 `auto`/假 `manual`、画板噪声/删除线、重复用例与破坏性顺序风险，再对照 PRD 做**最多 1 轮**原地修订（零硬伤直接放行，严格防膨胀）并双校验复检；

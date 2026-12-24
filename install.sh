@@ -31,6 +31,7 @@ for skill in mobile-app-agent app-test-design app-test-review app-test-runner ap
 done
 chmod +x \
   "$SKILLS_DIR/app-test-design/scripts/validate_cases.py" \
+  "$SKILLS_DIR/app-test-design/scripts/fetch_feishu_prd.py" \
   "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" \
   "$SKILLS_DIR/app-test-runner/scripts/local_device.py" \
   "$SKILLS_DIR/app-test-report/scripts/build_report.py"
@@ -113,8 +114,17 @@ tomllib.loads(agent_path.read_text(encoding="utf-8"))
 PY
 
 echo "==> 5/5 自检脚本运行..."
+python3 -B "$SKILLS_DIR/app-test-design/scripts/fetch_feishu_prd.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" wda status >/dev/null
+if command -v lark-cli >/dev/null 2>&1; then
+  echo "已检测到官方飞书 CLI (lark-cli)，支持优先走 CLI 并在异常时自动兜底飞书 MCP 拉取 PRD。"
+elif [[ -f "$HOME/.config/lark-mcp/config.json" ]]; then
+  echo "未检测到 lark-cli，但已检测到飞书 MCP 配置，拉取飞书 PRD 将自动兜底走飞书 MCP。"
+else
+  echo "提示：未检测到官方飞书 CLI (lark-cli) 或飞书 MCP 配置。如需直接拉取飞书需求文档，可执行："
+  echo "  npm install -g @larksuite/cli && lark-cli config init --brand feishu"
+fi
 python3 -B - "$SKILLS_DIR/app-test-runner/scripts" <<'PY'
 import sys
 

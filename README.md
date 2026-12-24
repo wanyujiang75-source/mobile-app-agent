@@ -57,6 +57,7 @@ bash install.sh
 | 能力 | 依赖工具 |
 | --- | --- |
 | 基础（用例校验 + 报告生成） | Python 3.11+（零第三方依赖） |
+| 飞书 PRD 拉取与清洗（推荐） | 官方飞书 CLI [`@larksuite/cli`](https://github.com/larksuite/cli)（首选）+ 飞书 MCP（`lark-mcp` 自动兜底），通过 `fetch_feishu_prd.py --backend auto` 秒级提取 Wiki/Docx 与画板 |
 | Android 真机 / 本地模拟器 | `adb`（Android Platform Tools）；legacy 还需 Maestro 2.12.1 + Java |
 | iOS 真机（macOS） | Xcode（`xcrun devicectl` + `xcodebuild` + 登录有效 Apple ID）；legacy 还需 `appium-webdriveragent`（`WebDriverAgent.xcodeproj`），可选 `iproxy` |
 | 可选高速引擎 | [Node.js 22.12+](https://github.com/callstack/agent-device#quick-start)、agent-device ≥ 0.22.8 及相应回放插件 |
@@ -83,7 +84,10 @@ agent-device plugins add @agent-device/replay @agent-device/maestro
 示例使用脚本安装后的路径，请先设置实际 Android 设备号 `SERIAL` 和应用包名 `APP_ID`。用例经 AI 预审并由人工确认后再操作设备。
 
 ```bash
-# 0. 用例契约校验 + 质量静态预审
+# 0a. 可选：一键提取并清洗飞书 Wiki/Docx 需求与内嵌画板（优先飞书 CLI，不可用自动兜底飞书 MCP）
+python3 ~/.codex/skills/app-test-design/scripts/fetch_feishu_prd.py "<FEISHU_URL>" --out-dir ./prd
+
+# 0b. 用例契约校验 + 质量静态预审
 python3 ~/.codex/skills/app-test-design/scripts/validate_cases.py cases.json --requirement-id REQ-001 \
   && python3 ~/.codex/skills/app-test-review/scripts/lint_cases.py cases.json --requirement-id REQ-001 --strict
 
