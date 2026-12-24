@@ -26,5 +26,3 @@ python3 <本技能目录>/scripts/build_report.py manifest.json --output-dir ./q
 若省略 `--output-dir`，默认写入 `manifest.json` 同级目录（或 `$WEKNORA_SKILL_OUTPUT_DIR`）。产物为：
 - `report.html`：单文件离线 HTML 报告（内嵌截图与可展开日志、真实/待确认缺陷徽章）
 - `report.json`：不含大体积 Base64 图片的结构化指标与逐例摘要 JSON
-
-> 同步支持 v1.3.0 跨端交易清单 `scenario-manifest.json`（`schema: "scenario-report-v1"`）：按「1 笔交易 = 1 条逻辑用例」统计严格通过率，展示双端并排截图、采集时间差、阶段时间线与 `submit_once` 提交态，并支持写后禁重跑的 `reproduction_status: "not_attempted"`。
