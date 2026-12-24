@@ -25,10 +25,11 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
      2. **CLI 不可用或执行失败时自动切换到飞书 MCP（`feishu-mcp`）**：脚本会自动复用本机已配置的飞书 MCP（`~/.gemini/config/mcp_config.json`、`~/.codex/config.toml` 或 `~/.config/lark-mcp/config.json`）依次调用 `wiki_v2_space_getNode` → `docx_v1_document_rawContent` → `docx_v1_documentBlock_list` → `board_v1_whiteboardNode_list` 并执行同一套画板清洗；若会话内已挂载 `feishu` MCP 工具，也可直接调用 MCP 兜底。
      3. **仅当 CLI 与 MCP 均不可用/无文档权限**（个人私有文档先提示用 `lark-cli auth login` 切 `--as user`）或明确需要肉眼核对纯视觉设计稿时，才可回退浏览器。
 
-1. **阶段一 · 用例生成 + 极速 AI 预审 + 人工终审（`$app-test-design` → `$app-test-review`）**：
-   - 先按 PRD/需求生成初版 `cases.json` 并运行 `validate_cases.py`；
-   - **立即执行 `$app-test-review` 极速单轮 AI 预审**：先用 `lint_cases.py`（< 0.1s）扫出模糊断言、假 `auto`/假 `manual`、画板噪声/删除线、重复用例与破坏性顺序风险，再对照 PRD 做**最多 1 轮**原地修订（零硬伤直接放行，严格防膨胀）并双校验复检；
-   - **只将最新修订版用例清单 + 3–6 行精简「AI 预审摘要」交给人工审核确认**（不展示被淘汰的初版）；待用户确认范围后进入阶段二（若用户已明确授权免确认直跑，仍先完成 AI 预审再推进）。
+1. **阶段一 · 分模块分片用例设计（`generate-test-cases` 内核）+ 极速 AI 预审 + 人工终审（`$app-test-design` → `$app-test-review`）**：
+   - 先整理规则账本（`R01..Rn`，标明已明确/QA派生/待确认/排除；**数据埋点/TA 埋点默认跳过不生成用例，除非用户明确要求**），默认按 `regular` 档位遵循 `$app-test-design` 及 `references/case-design.md` 原子拆分（1 验收点 = 1 原子用例，不把多模块揉成大杂烩；仅用户明确要求冒烟/准入时切 `smoke` 并同步传 `--profile smoke`）；
+   - **2 个及以上独立模块时必须按模块分片生成 `cases_<module>.json`**（可并行子代理分片编写，打破单次输出长度惰性），再用 `merge_cases.py` 合并顺延编号为严格 6 字段 `cases.json` 并运行 `validate_cases.py`；
+   - **立即执行 `$app-test-review` 极速单轮 AI 预审**：先用 `lint_cases.py --profile <regular|smoke>`（< 0.1s）扫出 P0/P1/P2 缺口、模糊断言、假 `auto`/假 `manual`、画板噪声/删除线、重复用例与破坏性顺序风险，再对照规则账本做**最多 1 轮**独立语义审校补漏并双校验复检；
+   - **只将最新修订版用例清单 + P0/P1/P2 统计 + 3–6 行精简「AI 预审摘要」交给人工审核确认**（不展示被淘汰的初版，并给出按优先级分批跑测建议）；待用户确认执行范围后进入阶段二（若用户已明确授权免确认直跑，仍先完成 AI 预审再推进）。
 2. **阶段二 · 选择设备与引擎（`$app-test-runner`）**：
    - 运行 `python3 "$SKILL_ROOT/../app-test-runner/scripts/local_device.py" devices --fast`，选定平台 `PLATFORM`（android 或 ios）、设备号 `SERIAL`（iOS 用 UDID）和应用标识 `APP_ID`。需要已装应用列表时去掉 `--fast`。
    - 查看 `tools.agent_device`、`tools.agent_device_plugins` 与 `tools.maestro`。不要为走 `agent-device` 的 iOS 套件预启动 WDA。
@@ -46,8 +47,8 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
    - 遵守 `launch-v1`：每条及复现前重启 App，严禁清除数据。断言失败在原引擎自动复现一次，依据失败现场 PNG 区分 `confirmed_defect` 与 `pending_confirmation`。审核增量写入的 `manifest.json`，不把执行错误算成产品缺陷。
    - **并发护栏**：`--serials id1,id2` 分片并发仅限**只读/无状态用例**或**不同测试账号设备**，同账号写数据场景严禁开启。
 5. **阶段五 · 离线报告（`$app-test-report`）**：
-   - 直接用 `run-suite` 产出的 `manifest.json` 渲染交付件：
+   - 直接用 `run-suite` 产出的 `manifest.json`（建议同时传入 `--cases cases.json` 展示优先级与步骤对照表）渲染交付件：
      ```bash
-     python3 "$SKILL_ROOT/../app-test-report/scripts/build_report.py" ./artifacts/suite-01/manifest.json --output-dir ./qa-report
+     python3 "$SKILL_ROOT/../app-test-report/scripts/build_report.py" ./artifacts/suite-01/manifest.json --cases ./cases.json --output-dir ./qa-report
      ```
    - 汇报覆盖率、严格通过率、真实缺陷与待确认缺陷、未测/手工边界，以及 `report.html`、`report.json` 与截图路径。

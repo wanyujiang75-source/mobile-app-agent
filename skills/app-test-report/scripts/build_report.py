@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Render frozen mobile run evidence to deterministic JSON and HTML."""
+"""Render frozen mobile run evidence to deterministic JSON and polished offline HTML."""
 
 import argparse
 import base64
 import binascii
 from collections import Counter
+from datetime import datetime
 import hashlib
 from html import escape
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -21,21 +24,65 @@ MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 MAX_REPORT_CASES = 100
 MAX_LOG_BYTES = 64 * 1024
 MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
+HTML_PREVIEW_THRESHOLD_BYTES = 220 * 1024
+HTML_PREVIEW_MAX_DIM = 1280
+HTML_PREVIEW_JPEG_QUALITY = "80"
+
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", re.ASCII)
 DIGEST = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 BEARER = re.compile(r"\bBearer\s+[^\s,'\"<>]+", re.IGNORECASE)
-SECRET = re.compile(r"\b(?:authorization|(?:api|access)[ _-]?key|token|password|secret)\s*[:=]\s*"
-                    r"(?:\[redacted\]|\"[^\"]*\"|'[^']*'|[^\s,;]+)", re.IGNORECASE)
+SECRET = re.compile(
+    r"(?:['\"])?\b(?:authorization|(?:api|access)[ _-]?key|token|password|secret)\b(?:['\"])?\s*[:=]\s*"
+    r"(?:\[redacted\]|\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)",
+    re.IGNORECASE,
+)
 DONE = {"passed", "failed", "flaky", "error"}
 CASE_STATUSES = DONE | {"blocked", "unknown", "skipped", "not_run", "canceled", "interrupted"}
 RUN_STATUSES = DONE | {"blocked", "unknown", "canceled", "interrupted"}
+PRIORITIES = {"P0", "P1", "P2", "P3"}
 CASE_BINDINGS = ("id", "title", "mode", "requirement_ids", "status")
 REPRODUCTION_FIELDS = ("defect_label", "reproduction_status", "reproduction_attempts")
 REPRODUCTION_LABELS = {"confirmed_defect": "reproduced", "pending_confirmation": "not_reproduced"}
-CASE_DETAILS = {"log", "log_ref", "screenshot", "screenshot_ref", "defect", *REPRODUCTION_FIELDS}
-BINDINGS = ("project_id", "task_id", "requirement_id", "case_revision", "run_id", "version_id", "digest",
-            "selection_digest", "app_id", "environment_revision", "serial", "run_status")
+OPTIONAL_CASE_UI_FIELDS = {"priority", "summary", "steps"}
+CASE_DETAILS = {"log", "log_ref", "screenshot", "screenshot_ref", "defect", *REPRODUCTION_FIELDS, *OPTIONAL_CASE_UI_FIELDS}
+BINDINGS = (
+    "project_id",
+    "task_id",
+    "requirement_id",
+    "case_revision",
+    "run_id",
+    "version_id",
+    "digest",
+    "selection_digest",
+    "app_id",
+    "environment_revision",
+    "serial",
+    "run_status",
+)
+OPTIONAL_MANIFEST_UI_FIELDS = {"title", "device_info", "generated_at", "summary_notes", "scope_notes"}
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+STATUS_META = {
+    "passed": ("通过", "passed"),
+    "failed": ("未通过", "failed"),
+    "error": ("执行异常", "error"),
+    "flaky": ("结果波动", "blocked"),
+    "blocked": ("阻塞 / 部分核验", "blocked"),
+    "unknown": ("状态未知", "blocked"),
+    "skipped": ("已跳过", "muted-tag"),
+    "not_run": ("未执行", "muted-tag"),
+    "canceled": ("已取消", "blocked"),
+    "interrupted": ("已中断", "blocked"),
+}
+
+NOISE_LOG_LINE_RE = re.compile(
+    r"^(?:\[engine:|Running on\b|>\s*Flow\b|\s*$|/.+/\.maestro/tests/|~/\.maestro/tests/|See logs at\b|Writing logs to\b)",
+    re.IGNORECASE,
+)
+FAIL_LINE_RE = re.compile(
+    r"(?:FAILED|Assertion|Exception|Error|Timeout|timed out|not found|not visible|DEADLINE_EXCEEDED|disconnect)",
+    re.IGNORECASE,
+)
 
 
 class ContractError(ValueError):
@@ -73,11 +120,21 @@ def scrub(value):
     return SECRET.sub("[redacted]", BEARER.sub("Bearer [redacted]", value))
 
 
+def _valid_text(value, max_len):
+    return (
+        isinstance(value, str)
+        and len(value) <= max_len
+        and not any((ord(c) < 32 and c not in "\n\r\t") or 0xD800 <= ord(c) <= 0xDFFF for c in value)
+    )
+
+
 def evidence_ref(value, expected, path):
     if value == "":
         return ""
     if value != expected:
-        raise ContractError(f"{path} must be a relative platform evidence path for the current project, run, and case")
+        raise ContractError(
+            f"{path} must be a relative platform evidence path for the current project, run, and case"
+        )
     return value
 
 
@@ -90,8 +147,12 @@ def png_details(encoded, path):
         raw = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError):
         raise ContractError(f"{path} must be a bounded Base64 PNG") from None
-    if (not raw.startswith(SIGNATURE) or len(raw) > MAX_SCREENSHOT_BYTES or len(raw) < 45
-            or raw[8:16] != b"\0\0\0\rIHDR"):
+    if (
+        not raw.startswith(SIGNATURE)
+        or len(raw) > MAX_SCREENSHOT_BYTES
+        or len(raw) < 45
+        or raw[8:16] != b"\0\0\0\rIHDR"
+    ):
         raise ContractError(f"{path} must be a bounded Base64 PNG")
     width, height = struct.unpack(">II", raw[16:24])
     if not 1 <= width <= 4096 or not 1 <= height <= 4096:
@@ -101,11 +162,18 @@ def png_details(encoded, path):
     while offset + 12 <= len(raw):
         size, chunk = struct.unpack_from(">I4s", raw, offset)
         end = offset + size + 12
-        if end > len(raw) or zlib.crc32(raw[offset + 4:end - 4]) != int.from_bytes(raw[end - 4:end], "big"):
+        if end > len(raw) or zlib.crc32(raw[offset + 4 : end - 4]) != int.from_bytes(
+            raw[end - 4 : end], "big"
+        ):
             break
         if chunk == b"IEND":
             if size == 0 and end == len(raw) and image_data:
-                return {"bytes": len(raw), "width": width, "height": height, "sha256": hashlib.sha256(raw).hexdigest()}
+                return {
+                    "bytes": len(raw),
+                    "width": width,
+                    "height": height,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
             break
         image_data |= chunk == b"IDAT"
         offset = end
@@ -121,19 +189,44 @@ def defect_decision(value):
         return False, []
     clean = {}
     for attempt in attempts:
-        if (isinstance(attempt, dict) and attempt.get("reset_verified") is True
-                and attempt.get("outcome") == "assertion_failed"
-                and all(identifier(attempt.get(key)) for key in ("attempt_id", "run_id", "evidence_id"))):
+        if (
+            isinstance(attempt, dict)
+            and attempt.get("reset_verified") is True
+            and attempt.get("outcome") == "assertion_failed"
+            and all(identifier(attempt.get(key)) for key in ("attempt_id", "run_id", "evidence_id"))
+        ):
             clean[attempt["attempt_id"]] = attempt["evidence_id"]
     evidence = sorted(set(clean.values()))
     return len(evidence) >= 2, evidence
 
 
+def _validate_steps(raw_steps, path):
+    if raw_steps is None:
+        return []
+    if not isinstance(raw_steps, list) or len(raw_steps) > 40:
+        raise ContractError(f"{path}.steps must be a bounded list")
+    cleaned = []
+    for idx, step in enumerate(raw_steps):
+        if not isinstance(step, dict):
+            raise ContractError(f"{path}.steps[{idx}] must be an object")
+        action = step.get("action", "")
+        expected = step.get("expected", "")
+        if not (_valid_text(action, 600) and _valid_text(expected, 600)):
+            raise ContractError(f"{path}.steps[{idx}] has invalid text")
+        cleaned.append({"action": scrub(action.strip()), "expected": scrub(expected.strip())})
+    return cleaned
+
+
 def case_result(case, manifest, path):
     fields(case, CASE_BINDINGS, CASE_DETAILS, path)
     title = case["title"]
-    if (not identifier(case["id"]) or not isinstance(title, str) or not title.strip() or len(title) > 240
-            or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in title)):
+    if (
+        not identifier(case["id"])
+        or not isinstance(title, str)
+        or not title.strip()
+        or len(title) > 240
+        or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in title)
+    ):
         raise ContractError(f"{path} needs a valid case ID and title")
     if not choice(case["mode"], {"auto", "manual"}) or not choice(case["status"], CASE_STATUSES):
         raise ContractError(f"{path} has an unsupported mode or status")
@@ -159,21 +252,78 @@ def case_result(case, manifest, path):
     if reproduction:
         label = reproduction.get("defect_label")
         attempts = reproduction.get("reproduction_attempts")
-        if (case["status"] != "failed" or type(attempts) is not int or attempts != 2
-                or not choice(label, REPRODUCTION_LABELS)
-                or reproduction.get("reproduction_status") != REPRODUCTION_LABELS[label]):
+        if (
+            case["status"] != "failed"
+            or type(attempts) is not int
+            or attempts != 2
+            or not choice(label, REPRODUCTION_LABELS)
+            or reproduction.get("reproduction_status") != REPRODUCTION_LABELS[label]
+        ):
             raise ContractError(f"{path} has inconsistent reproduction fields")
     confirmed, defect_refs = defect_decision(case.get("defect"))
     confirmed &= case["status"] == "failed"
-    return {**{name: case[name] for name in CASE_BINDINGS}, "title": scrub(title), "log": log, "log_ref": log_ref,
-            "screenshot": png, "screenshot_ref": screenshot_ref, "screenshot_sha256": image["sha256"] if image else None,
-            "screenshot_bytes": image["bytes"] if image else None,
-            "missing_evidence": evidence, "defect_confirmed": confirmed,
-            "defect_evidence_ids": defect_refs if confirmed else [], **reproduction}
+
+    extra = {}
+    if "priority" in case:
+        if not choice(case["priority"], PRIORITIES):
+            raise ContractError(f"{path}.priority must be P0..P3")
+        extra["priority"] = case["priority"]
+    if "summary" in case:
+        if not _valid_text(case["summary"], 600):
+            raise ContractError(f"{path}.summary must be bounded text")
+        extra["summary"] = scrub(case["summary"].strip())
+    if "steps" in case:
+        extra["steps"] = _validate_steps(case["steps"], path)
+
+    return {
+        **{name: case[name] for name in CASE_BINDINGS},
+        "title": scrub(title),
+        "log": log,
+        "log_ref": log_ref,
+        "screenshot": png,
+        "screenshot_ref": screenshot_ref,
+        "screenshot_sha256": image["sha256"] if image else None,
+        "screenshot_bytes": image["bytes"] if image else None,
+        "missing_evidence": evidence,
+        "defect_confirmed": confirmed,
+        "defect_evidence_ids": defect_refs if confirmed else [],
+        **reproduction,
+        **extra,
+    }
+
+
+def _validate_optional_manifest_ui(manifest):
+    ui = {}
+    for key, max_len in (("title", 180), ("device_info", 220), ("generated_at", 64)):
+        if key in manifest:
+            if not _valid_text(manifest[key], max_len):
+                raise ContractError(f"manifest.{key} must be bounded text")
+            ui[key] = scrub(manifest[key].strip())
+    if "summary_notes" in manifest:
+        notes = manifest["summary_notes"]
+        if not isinstance(notes, list) or len(notes) > 12:
+            raise ContractError("manifest.summary_notes must be a bounded list")
+        cleaned = []
+        for idx, note in enumerate(notes):
+            if not isinstance(note, dict):
+                raise ContractError(f"manifest.summary_notes[{idx}] must be an object")
+            title = note.get("title", "")
+            body = note.get("body", "")
+            level = note.get("level", "warn")
+            if not (_valid_text(title, 160) and _valid_text(body, 1000) and choice(level, {"ok", "warn", "bad"})):
+                raise ContractError(f"manifest.summary_notes[{idx}] has invalid fields")
+            cleaned.append({"title": scrub(title.strip()), "body": scrub(body.strip()), "level": level})
+        ui["summary_notes"] = cleaned
+    if "scope_notes" in manifest:
+        scopes = manifest["scope_notes"]
+        if not isinstance(scopes, list) or len(scopes) > 16 or not all(_valid_text(s, 1000) for s in scopes):
+            raise ContractError("manifest.scope_notes must be a bounded list of strings")
+        ui["scope_notes"] = [scrub(s.strip()) for s in scopes if s.strip()]
+    return ui
 
 
 def build_report(manifest):
-    fields(manifest, (*BINDINGS, "cases"), set(), "manifest")
+    fields(manifest, (*BINDINGS, "cases"), OPTIONAL_MANIFEST_UI_FIELDS, "manifest")
     for key in BINDINGS:
         value = manifest[key]
         if key == "run_status":
@@ -184,6 +334,7 @@ def build_report(manifest):
             valid = identifier(value)
         if not valid:
             raise ContractError(f"manifest.{key} has an invalid value")
+    ui = _validate_optional_manifest_ui(manifest)
     source = manifest["cases"]
     if not isinstance(source, list) or not 1 <= len(source) <= MAX_REPORT_CASES:
         raise ContractError(f"manifest.cases must contain 1 to {MAX_REPORT_CASES} cases")
@@ -196,59 +347,670 @@ def build_report(manifest):
     verified = sum(case["status"] == "passed" and not case["missing_evidence"] for case in automatic)
     unresolved = sum(counts[status] for status in {"blocked", "unknown", "canceled", "interrupted"})
     missing = sum(bool(case["missing_evidence"]) for case in automatic)
-    return {**{key: manifest[key] for key in BINDINGS}, "cases": cases,
-            "complete": manifest["run_status"] in DONE and not unresolved and not missing,
-            "metrics": {"total": len(cases), "automatic": len(automatic), "manual": len(cases) - len(automatic),
-                        "completed": completed, "verified_passed": verified, "strict_pass_rate": verified / completed if completed else None,
-                        "execution_coverage": completed / len(automatic) if automatic else None,
-                        "confirmed_defects": sum(case["defect_confirmed"] or case.get("defect_label") == "confirmed_defect"
-                                                 for case in automatic),
-                        "pending_defects": sum(case.get("defect_label") == "pending_confirmation" for case in automatic),
-                        "missing_evidence_cases": missing, "status_counts": dict(sorted(counts.items()))}}
+    return {
+        **{key: manifest[key] for key in BINDINGS},
+        **ui,
+        "cases": cases,
+        "complete": manifest["run_status"] in DONE and not unresolved and not missing,
+        "metrics": {
+            "total": len(cases),
+            "automatic": len(automatic),
+            "manual": len(cases) - len(automatic),
+            "completed": completed,
+            "verified_passed": verified,
+            "strict_pass_rate": verified / completed if completed else None,
+            "execution_coverage": completed / len(automatic) if automatic else None,
+            "confirmed_defects": sum(
+                case["defect_confirmed"] or case.get("defect_label") == "confirmed_defect"
+                for case in automatic
+            ),
+            "pending_defects": sum(case.get("defect_label") == "pending_confirmation" for case in automatic),
+            "missing_evidence_cases": missing,
+            "status_counts": dict(sorted(counts.items())),
+        },
+    }
 
 
-def render_case(case):
-    image = (f'<img src="data:image/png;base64,{escape(case["screenshot"], quote=True)}" alt="执行截图">'
-             if case["screenshot"] else "")
-    for key, label in (("log_ref", "运行日志"), ("screenshot_ref", "执行截图")):
-        if case[key]:
-            image += f'<p><a href="{escape(case[key], quote=True)}">{label}</a></p>'
-    log = f'<details><summary>日志摘录</summary><pre>{escape(case["log"])}</pre></details>' if case["log"] else ""
-    missing = f'<p>证据缺失：{escape(", ".join(case["missing_evidence"]))}</p>' if case["missing_evidence"] else ""
-    label = case.get("defect_label")
-    defect = ""
-    if label == "confirmed_defect":
-        defect = '<p><strong class="badge confirmed">真实缺陷（二次复现）</strong></p>'
-    elif label == "pending_confirmation":
-        defect = '<p><strong class="badge pending">待确认缺陷（二次未复现）</strong></p>'
-    if case["defect_confirmed"]:
-        defect += "<p>测试者已确认产品缺陷</p>"
-    return (f'<article><h3>{escape(case["id"])} · {escape(case["title"])}</h3>'
-            f'<p>{escape(case["mode"])} · {escape(case["status"])}</p>{missing}{defect}{image}{log}</article>')
+def load_case_metadata(cases_path):
+    """Optionally read priority, title, mode, and steps from cases.json to enrich HTML rendering only."""
+    raw = json.loads(cases_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    if not isinstance(raw, list):
+        raise ContractError("cases.json must be a JSON array")
+    by_id = {}
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict) or not identifier(item.get("id")):
+            raise ContractError(f"cases[{idx}] must be an object with a valid id")
+        cid = item["id"]
+        if cid in by_id:
+            raise ContractError(f"cases.json contains duplicate case ID: {cid}")
+        meta = {}
+        if choice(item.get("priority"), PRIORITIES):
+            meta["priority"] = item["priority"]
+        if isinstance(item.get("title"), str) and item["title"].strip():
+            meta["title"] = scrub(item["title"].strip())
+        if choice(item.get("mode"), {"auto", "manual"}):
+            meta["mode"] = item["mode"]
+        if isinstance(item.get("steps"), list):
+            meta["steps"] = _validate_steps(item["steps"], f"cases[{cid}]")
+        by_id[cid] = meta
+    return by_id
 
 
-def render_html(report):
+def enrich_report_for_html(report, case_meta):
+    """Return an HTML-only copy enriched with cases.json without mutating report.json."""
+    enriched_cases = []
+    manifest_ids = set()
+    mismatch_warnings = []
+    for orig in report["cases"]:
+        c = dict(orig)
+        cid = c["id"]
+        manifest_ids.add(cid)
+        extra = case_meta.get(cid)
+        if extra:
+            if extra.get("priority") and not c.get("priority"):
+                c["priority"] = extra["priority"]
+            if extra.get("steps") and not c.get("steps"):
+                c["steps"] = extra["steps"]
+            if extra.get("mode") and extra["mode"] != c["mode"]:
+                mismatch_warnings.append(f"{cid} 模式不一致（manifest={c['mode']}, cases.json={extra['mode']}）")
+        enriched_cases.append(c)
+    unselected_ids = [cid for cid in case_meta if cid not in manifest_ids]
+    return {
+        **report,
+        "cases": enriched_cases,
+        "_design_total": len(case_meta),
+        "_unselected_ids": unselected_ids,
+        "_case_meta_warnings": mismatch_warnings,
+    }
+
+
+def _compress_png_for_html(png_b64):
+    """Shrink large PNGs to crisp JPEG previews for offline HTML while keeping report.json bound to raw PNG."""
+    if not png_b64:
+        return None, None
+    raw = base64.b64decode(png_b64)
+    if len(raw) <= HTML_PREVIEW_THRESHOLD_BYTES:
+        return "image/png", png_b64
+    sips_bin = shutil.which("sips") or ("/usr/bin/sips" if os.path.isfile("/usr/bin/sips") else None)
+    if not sips_bin:
+        return "image/png", png_b64
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.png"
+            dst = Path(tmp) / "preview.jpg"
+            src.write_bytes(raw)
+            proc = subprocess.run(
+                [
+                    sips_bin,
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    HTML_PREVIEW_JPEG_QUALITY,
+                    "-Z",
+                    str(HTML_PREVIEW_MAX_DIM),
+                    str(src),
+                    "--out",
+                    str(dst),
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and dst.is_file():
+                jpg = dst.read_bytes()
+                if jpg.startswith(b"\xff\xd8\xff") and jpg.endswith(b"\xff\xd9") and len(jpg) < len(raw):
+                    return "image/jpeg", base64.b64encode(jpg).decode("ascii")
+    except Exception:
+        pass
+    return "image/png", png_b64
+
+
+def _derive_case_summary(case):
+    if case.get("summary"):
+        return case["summary"]
+    status = case["status"]
+    mode = case["mode"]
+    log = (case.get("log") or "").strip()
+    lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
+
+    if mode == "manual":
+        if status == "passed":
+            return "人工核验通过。"
+        if status == "failed":
+            return "人工核验未通过，请查看下方核验记录。"
+        if status == "blocked":
+            return "人工核验受环境/前提条件限制，仅完成部分核验或暂阻塞。"
+        return "需人工核验项目，本批次未执行自动化校验。"
+
+    if status == "passed":
+        if case["missing_evidence"]:
+            return f"自动化脚本执行通过，但缺少必要证据（{', '.join(case['missing_evidence'])}）。"
+        completed_steps = sum(1 for ln in lines if ln.endswith("COMPLETED") or "✓" in ln)
+        if completed_steps:
+            return f"自动化执行通过（共完成 {completed_steps} 个校验步骤），已附完整日志与真机截图。"
+        return "自动化执行通过，已附完整日志与真机截图。"
+
+    # For failed/error/blocked/flaky: extract meaningful reason, never raw .maestro/tests/... paths
+    picked = ""
+    for ln in lines:
+        if NOISE_LOG_LINE_RE.search(ln):
+            continue
+        if FAIL_LINE_RE.search(ln) and "COMPLETED" not in ln:
+            picked = ln
+            break
+    if not picked:
+        for ln in reversed(lines):
+            if not NOISE_LOG_LINE_RE.search(ln):
+                picked = ln
+                break
+    if len(picked) > 180:
+        picked = picked[:177] + "..."
+
+    if status == "failed":
+        prefix = (
+            "二次复现仍失败（已归类真实缺陷）："
+            if case.get("defect_label") == "confirmed_defect"
+            else "断言未通过（待人工复核）："
+        )
+        return f"{prefix}{picked}" if picked else prefix.rstrip("：") + "。"
+    if status == "error":
+        return f"执行过程出现工具/设备异常（未计为产品缺陷）：{picked}" if picked else "执行过程出现工具/设备异常（未计为产品缺陷）。"
+    if status == "blocked":
+        return f"前置条件或环境阻塞：{picked}" if picked else "前置条件或环境阻塞，未完成完整核验。"
+    if status in {"not_run", "skipped"}:
+        return "本批次未执行该用例。"
+    return picked or f"当前状态：{STATUS_META.get(status, (status, 'muted'))[0]}。"
+
+
+def _build_auto_verdict_notes(report):
+    if report.get("summary_notes"):
+        return report["summary_notes"]
     metrics = report["metrics"]
+    cases = report["cases"]
+    notes = []
+
+    failed_cases = [c for c in cases if c["status"] == "failed"]
+    error_cases = [c for c in cases if c["status"] == "error"]
+    blocked_cases = [c for c in cases if c["status"] in {"blocked", "unknown", "interrupted", "canceled", "flaky"}]
+    passed_auto = [c for c in cases if c["mode"] == "auto" and c["status"] == "passed" and not c["missing_evidence"]]
+    manual_cases = [c for c in cases if c["mode"] == "manual"]
+    not_run_auto = [c for c in cases if c["mode"] == "auto" and c["status"] in {"not_run", "skipped"}]
+
+    if failed_cases:
+        ids = "、".join(c["id"] for c in failed_cases[:8])
+        suffix = f" 等 {len(failed_cases)} 条" if len(failed_cases) > 8 else ""
+        notes.append({
+            "level": "bad",
+            "title": f"发现 {len(failed_cases)} 条未通过用例（真实缺陷 {metrics['confirmed_defects']} / 待确认 {metrics['pending_defects']}）",
+            "body": f"涉及用例：{ids}{suffix}。请展开对应卡片核对失败现场截图与日志，再决定是否阻断发布。",
+        })
+
+    if error_cases:
+        ids = "、".join(c["id"] for c in error_cases[:8])
+        suffix = f" 等 {len(error_cases)} 条" if len(error_cases) > 8 else ""
+        notes.append({
+            "level": "warn",
+            "title": f"有 {len(error_cases)} 条用例发生执行异常（不计为产品缺陷）",
+            "body": f"涉及用例：{ids}{suffix}。多为驱动断连、超时或设备环境问题，建议排除设备干扰后补跑复验。",
+        })
+
+    if not report["complete"] or blocked_cases or not_run_auto or manual_cases:
+        parts = []
+        if not report["complete"]:
+            parts.append(f"当前运行状态为 {report['run_status']}，证据尚不完整")
+        if blocked_cases:
+            parts.append(f"{len(blocked_cases)} 条阻塞/部分核验")
+        if not_run_auto:
+            parts.append(f"{len(not_run_auto)} 条自动用例未执行")
+        if manual_cases:
+            parts.append(f"{len(manual_cases)} 条人工用例需独立核验")
+        if metrics["missing_evidence_cases"]:
+            parts.append(f"{metrics['missing_evidence_cases']} 条缺少必要日志或截图")
+        notes.append({
+            "level": "warn",
+            "title": "发布前仍需核对的验收边界",
+            "body": "；".join(parts) + "。严格通过率仅统计已完成且证据齐全的自动用例。",
+        })
+
+    if passed_auto:
+        rate = metrics["strict_pass_rate"]
+        rate_str = f"{rate:.1%}" if rate is not None else "—"
+        sample = "、".join(c["id"] for c in passed_auto[:6])
+        more = f" 等共 {len(passed_auto)} 条" if len(passed_auto) > 6 else f"（共 {len(passed_auto)} 条）"
+        notes.append({
+            "level": "ok",
+            "title": "已验证通过的核心自动化路径",
+            "body": f"已通过并附齐证据：{sample}{more}，已完成自动用例严格通过率 {rate_str}。",
+        })
+
+    unselected = report.get("_unselected_ids") or []
+    meta_warnings = report.get("_case_meta_warnings") or []
+    if unselected:
+        sample = "、".join(unselected[:8])
+        more = f" 等 {len(unselected)} 条" if len(unselected) > 8 else ""
+        notes.append({
+            "level": "warn",
+            "title": f"本次为子集选跑：尚有 {len(unselected)} 条设计用例未纳入本批次",
+            "body": f"设计总数 {report.get('_design_total')} 条，本清单包含 {metrics['total']} 条；未选跑用例：{sample}{more}。本报告仅代表本次选跑子集，不代表全量需求验收通过。",
+        })
+    if meta_warnings:
+        notes.append({
+            "level": "warn",
+            "title": "manifest 与 cases.json 存在元数据差异",
+            "body": "；".join(meta_warnings[:5]),
+        })
+
+    if not notes:
+        notes.append({
+            "level": "warn",
+            "title": "暂无已完成自动化用例",
+            "body": "本清单尚未包含已完成的自动化执行结果，请确认设备运行与用例状态。",
+        })
+    return notes
+
+
+def _header_verdict(report):
+    metrics = report["metrics"]
+    cases = report["cases"]
+    failed_count = sum(1 for c in cases if c["status"] == "failed")
+    error_count = sum(1 for c in cases if c["status"] == "error")
+    flaky_or_blocked = sum(
+        1 for c in cases if c["status"] in {"flaky", "blocked", "unknown", "interrupted", "canceled"}
+    )
+    not_run_auto = sum(1 for c in cases if c["mode"] == "auto" and c["status"] in {"not_run", "skipped"})
+    unselected = report.get("_unselected_ids") or []
+    manual_unpassed = sum(1 for c in cases if c["mode"] == "manual" and c["status"] != "passed")
+
+    if metrics["confirmed_defects"] > 0:
+        return "发现缺陷", "badge-bad"
+    if failed_count > 0:
+        return "存在未通过项（待复核）", "badge-bad"
+    if (
+        error_count > 0
+        or flaky_or_blocked > 0
+        or not_run_auto > 0
+        or not report["complete"]
+        or metrics["missing_evidence_cases"] > 0
+        or unselected
+    ):
+        return "暂缓全量验收", "badge-warn"
+    if metrics["automatic"] == 0:
+        return "待人工核验" if manual_unpassed > 0 else "人工验收通过", "badge-warn" if manual_unpassed > 0 else "badge-ok"
+    if report["run_status"] == "passed" and metrics["verified_passed"] == metrics["automatic"]:
+        if manual_unpassed > 0:
+            return "自动化通过 · 待人工补齐", "badge-warn"
+        return "验收通过", "badge-ok"
+    return "暂缓全量验收", "badge-warn"
+
+
+def render_case(case, *, compress_images=True):
+    status = case["status"]
+    mode = case["mode"]
+    priority = case.get("priority", "")
+    status_label, status_cls = STATUS_META.get(status, (status, "muted"))
+    mode_label = "自动" if mode == "auto" else "人工"
+    meta_text = f"{priority} · {mode_label}" if priority else mode_label
+
+    # Normalize filter bucket for clean JS filtering
+    if status == "passed":
+        data_state = "passed"
+    elif status == "failed":
+        data_state = "failed"
+    elif status == "error":
+        data_state = "error"
+    elif status in {"blocked", "flaky", "unknown", "interrupted", "canceled"}:
+        data_state = "blocked"
+    else:
+        data_state = "not_run"
+
+    badges = [f'<span class="tag {status_cls}">{escape(status_label)}</span>']
+    defect_label = case.get("defect_label")
+    if defect_label == "confirmed_defect":
+        badges.append('<span class="tag failed">真实缺陷 · 二次复现</span>')
+    elif defect_label == "pending_confirmation":
+        badges.append('<span class="tag blocked">待确认 · 二次未复现</span>')
+    if case.get("defect_confirmed"):
+        badges.append('<span class="tag failed">测试者已确认</span>')
+
+    summary_text = _derive_case_summary(case)
+    missing_html = (
+        f'<p class="warn-line">⚠ 证据缺失：{escape("、".join(case["missing_evidence"]))}</p>'
+        if case["missing_evidence"]
+        else ""
+    )
+
+    # Evidence gallery
+    gallery_items = []
+    if case.get("screenshot"):
+        mime, b64_img = (
+            _compress_png_for_html(case["screenshot"]) if compress_images else ("image/png", case["screenshot"])
+        )
+        caption = "失败现场截图" if status == "failed" else ("异常现场截图" if status == "error" else "执行结果截图")
+        gallery_items.append(
+            f'<figure><img loading="lazy" tabindex="0" alt="{escape(caption, quote=True)}" '
+            f'src="data:{mime};base64,{escape(b64_img, quote=True)}"><figcaption>{escape(caption)}</figcaption></figure>'
+        )
+
+    refs_html = ""
+    for key, label in (("log_ref", "原始运行日志"), ("screenshot_ref", "原始执行截图")):
+        if case.get(key):
+            refs_html += f' <a href="{escape(case[key], quote=True)}">{label}</a>'
+    if refs_html:
+        refs_html = f'<p class="muted">平台证据链接：{refs_html}</p>'
+
+    # Optional steps table
+    steps_html = ""
+    steps = case.get("steps") or []
+    if steps:
+        rows = "".join(
+            f"<tr><td>{escape(s['action'])}</td><td>{escape(s['expected'])}</td></tr>"
+            for s in steps
+        )
+        steps_html = (
+            "<details><summary>确认版步骤与预期</summary>"
+            '<div class="scroll"><table class="steps"><thead><tr><th>操作与前提</th><th>验收条件</th></tr></thead>'
+            f"<tbody>{rows}</tbody></table></div></details>"
+        )
+
+    log_html = (
+        f'<details><summary>执行日志（{len(case["log"].splitlines())} 行）</summary><pre>{escape(case["log"])}</pre></details>'
+        if case.get("log")
+        else ""
+    )
+
+    gallery_html = f'<div class="gallery">{"".join(gallery_items)}</div>' if gallery_items else ""
+
+    details_parts = [p for p in (gallery_html, refs_html, steps_html, log_html) if p]
+    details_block = ""
+    if details_parts:
+        img_hint = f" · {len(gallery_items)} 张图" if gallery_items else ""
+        step_hint = f" · {len(steps)} 步" if steps else ""
+        open_attr = " open" if status in {"failed", "error"} else ""
+        details_block = (
+            f"<details{open_attr}><summary>查看证据与日志{img_hint}{step_hint}</summary>"
+            f'{"".join(details_parts)}</details>'
+        )
+
+    return (
+        f'<article data-state="{data_state}" data-mode="{escape(mode, quote=True)}" '
+        f'data-p="{escape(priority, quote=True)}" id="{escape(case["id"], quote=True)}">'
+        f'<div class="line">'
+        f'<span class="key">{escape(case["id"])}</span>'
+        f'<span class="title">{escape(case["title"])}</span>'
+        f'<small>{escape(meta_text)}</small>'
+        f'{"".join(badges)}'
+        f"</div>"
+        f"<p>{escape(summary_text)}</p>"
+        f"{missing_html}"
+        f"{details_block}"
+        f"</article>"
+    )
+
+
+REPORT_CSS = """
+*{box-sizing:border-box}
+body{margin:0;background:#f6f7fa;color:#17243a;font:15px/1.65 -apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif}
+main{max-width:1130px;margin:auto;padding:36px 24px 64px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(24px,4vw,36px);letter-spacing:-.5px;line-height:1.3;margin:14px 0 8px}
+h2{font-size:20px;margin:26px 0 12px}
+a{color:#394eb2;text-underline-offset:3px}
+header{background:#1c2544;color:#fff;padding:28px 30px;border-radius:20px}
+.line{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.eyebrow{font-size:12px;letter-spacing:.12em;font-weight:650;color:#b9c7e6;text-transform:uppercase}
+header p{color:#d5dcef;font-size:14px}
+.badge,.tag{font-weight:600;display:inline-block;font-size:12px;padding:3px 10px;border-radius:7px;white-space:nowrap}
+.badge-warn{color:#754416;background:#ffedc9}
+.badge-ok{color:#08664e;background:#d3f7e8}
+.badge-bad{color:#9e232b;background:#ffe0e2}
+.tag{background:#eceff6;color:#566175}
+.passed{color:#087058;background:#dbf5eb}
+.failed,.error{color:#b62e36;background:#ffe5e5}
+.blocked{color:#915211;background:#fff0d6}
+.muted-tag{background:#eceff6;color:#566175}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:15px 0 10px}
+.tile,.box,article{background:#fff;border-radius:14px;border:1px solid #e0e5ee}
+.tile{padding:15px 20px}
+.tile b{display:block;font-size:28px;color:#253462;font-variant-numeric:tabular-nums;margin-top:2px}
+.tile.bad b{color:#b62e36}
+.tile.warn b{color:#915211}
+.tile.ok b{color:#087058}
+.tile span,small,.muted{color:#657187;font-size:13px}
+.box{padding:20px 22px;margin-top:16px}
+.box h2{margin-top:0}
+.note{border-left:3px solid #cb852b;padding-left:13px;margin:13px 0}
+.note b{display:block;margin-bottom:2px}
+.note.ok{border-color:#198463}
+.note.bad{border-color:#ce464a}
+.filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}
+button,input{font:inherit;border:1px solid #d8deea;border-radius:8px;padding:6px 13px;background:#fff;color:#2c3b54;font-size:14px}
+button,summary{cursor:pointer}
+button[aria-pressed=true]{background:#2e4076;color:#fff;border-color:#2e4076}
+input{flex:1;min-width:150px}
+article{padding:17px 21px;margin:9px 0}
+article p{font-size:14px;margin-top:8px;color:#47556d}
+.warn-line{color:#915211;font-weight:600}
+.title{font-size:16px;font-weight:630;flex:1;min-width:220px}
+.key{font:600 13px ui-monospace,Menlo,monospace;color:#415592}
+summary{color:#405693;font-size:14px;margin-top:9px;user-select:none}
+details[open]>summary{margin-bottom:10px}
+.gallery{display:flex;gap:13px;overflow:auto;padding:4px 0 10px}
+.gallery figure{margin:0;flex-shrink:0;text-align:center}
+figcaption{font-size:12px;color:#657187;margin-top:4px}
+.gallery img{height:306px;width:auto;border-radius:9px;border:1px solid #dde2eb;cursor:zoom-in;display:block}
+pre{background:#f2f4f8;color:#20314c;border-radius:10px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.7 ui-monospace,Menlo,monospace;margin:6px 0 0;max-height:420px;overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:13px}
+td,th{padding:8px 10px;border-bottom:1px solid #e5e9ef;text-align:left;vertical-align:top}
+th{color:#46546f;background:#f1f4fa}
+.scroll{overflow:auto}
+.steps td{width:50%}
+.meta-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 18px;margin:10px 0 14px}
+.meta-item span{display:block;font-size:12px;color:#657187}
+.meta-item strong{display:block;font-size:14px;color:#17243a;font-weight:600;overflow-wrap:anywhere}
+.foot{margin-top:16px;padding-top:12px;border-top:1px solid #e5e9ef;overflow-wrap:anywhere}
+.mono{font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere;font-size:12px}
+dialog{border:none;border-radius:14px;padding:10px;max-width:95vw;background:#fff}
+dialog::backdrop{background:#10172bbe}
+dialog img{display:block;height:auto;max-width:87vw;max-height:88vh;cursor:zoom-out;border-radius:8px}
+#count{min-width:52px;text-align:right}
+article[hidden]{display:none}
+@media(max-width:670px){
+  main{padding:16px 12px}
+  .stats,.meta-grid{grid-template-columns:repeat(2,1fr)}
+  .box,article,header{padding:15px}
+  .title{order:5;flex-basis:100%}
+  article p{margin-top:4px}
+  .tile b{font-size:23px}
+  .tile{padding:12px}
+  input{width:100%}
+}
+@media print{
+  main{padding:0}
+  .filters,dialog{display:none}
+  article{break-inside:avoid}
+  .gallery{flex-wrap:wrap}
+  article[hidden]{display:block}
+  header{background:#fff;color:#17243a;border:1px solid #ccc}
+  header p,.eyebrow{color:#39445e}
+}
+""".strip()
+
+REPORT_JS = """
+let mode='all';
+const articles=[...document.querySelectorAll('article')];
+const q=document.getElementById('q');
+const countEl=document.getElementById('count');
+function show(){
+  let n=0;
+  const kw=(q.value||'').trim().toLowerCase();
+  for(const a of articles){
+    const st=a.dataset.state||'';
+    const md=a.dataset.mode||'';
+    const pr=a.dataset.p||'';
+    const matchMode=(
+      mode==='all' ||
+      (mode==='todo' && st!=='passed') ||
+      (mode==='p0' && pr==='P0' && st!=='passed') ||
+      st===mode ||
+      md===mode
+    );
+    const matchKw=!kw || a.textContent.toLowerCase().includes(kw);
+    a.hidden=!(matchMode && matchKw);
+    if(!a.hidden)n++;
+  }
+  countEl.textContent=n+' 条';
+}
+function syncToggleLabel(){
+  if(!toggleBtn)return;
+  const visibleDetails=articles.filter(a=>!a.hidden).map(a=>a.querySelector(':scope > details')).filter(Boolean);
+  const allOpen=visibleDetails.length>0 && visibleDetails.every(d=>d.open);
+  toggleBtn.textContent=allOpen?'收起当前':'展开当前';
+}
+document.querySelectorAll('button[data-s]').forEach(b=>{
+  b.onclick=()=>{
+    mode=b.dataset.s;
+    document.querySelectorAll('button[data-s]').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
+    show();
+    syncToggleLabel();
+  };
+});
+const toggleBtn=document.getElementById('toggle-all');
+if(toggleBtn){
+  toggleBtn.onclick=()=>{
+    const visibleDetails=articles.filter(a=>!a.hidden).map(a=>a.querySelector(':scope > details')).filter(Boolean);
+    const shouldOpen=!visibleDetails.every(d=>d.open);
+    for(const d of visibleDetails){d.open=shouldOpen;}
+    syncToggleLabel();
+  };
+}
+q.addEventListener('input',()=>{show();syncToggleLabel();});
+const dialog=document.querySelector('dialog');
+const dImg=dialog?dialog.querySelector('img'):null;
+document.querySelectorAll('.gallery img').forEach(img=>{
+  img.onclick=()=>{if(dialog&&dImg){dImg.src=img.src;dImg.alt=img.alt||'截图放大';dialog.showModal();}};
+  img.onkeydown=ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();img.click();}};
+});
+if(dialog){dialog.onclick=()=>dialog.close();}
+show();
+syncToggleLabel();
+""".strip()
+
+
+def render_html(report, *, compress_images=True):
+    metrics = report["metrics"]
+    cases = report["cases"]
     rate = metrics["strict_pass_rate"]
+    cov = metrics["execution_coverage"]
     percent = f"{rate:.1%}" if rate is not None else "无已完成用例"
+    cov_str = f"{cov:.1%}" if cov is not None else "—"
     completion = "证据完整" if report["complete"] else "证据不完整"
-    identity = "".join(f"<dt>{title}</dt><dd>{escape(report[key])}</dd>" for key, title in (
-        ("requirement_id", "需求"), ("case_revision", "用例修订"), ("run_id", "运行"),
-        ("version_id", "发布版本"), ("digest", "制品摘要"), ("selection_digest", "选跑摘要"),
-        ("environment_revision", "环境"), ("serial", "设备"), ("run_status", "运行状态")))
-    body = "".join(render_case(case) for case in report["cases"])
-    return ("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>移动端测试报告</title>"
-            "<style>body{margin:2rem auto;padding:0 1rem;max-width:64rem;font:1rem/1.5 system-ui;color:#202d35}"
-            "article{border-top:1px solid #d6dee2;padding:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}"
-            "img{max-width:100%;max-height:24rem}dt{font-weight:650}dd{overflow-wrap:anywhere}"
-            ".badge{display:inline-block;padding:.1rem .55rem;border-radius:.4rem}"
-            ".confirmed{background:#fee4e2;color:#8b2020}.pending{background:#fef0c7;color:#6e4400}"
-            "summary{cursor:pointer}</style></head><body><main><h1>移动端测试报告</h1>"
-            f"<p>{completion} · 严格通过率 {percent} · 已完成 {metrics['completed']} 条</p>"
-            f"<p>自动化 {metrics['automatic']} 条 · 人工 {metrics['manual']} 条 · 真实缺陷 {metrics['confirmed_defects']} 项"
-            f" · 待确认缺陷 {metrics['pending_defects']} 项</p>"
-            f"<dl>{identity}</dl><h2>逐用例结果</h2>{body}</main></body></html>\n")
+    verdict_text, verdict_cls = _header_verdict(report)
+
+    passed_total = sum(
+        1 for c in cases if c["status"] == "passed" and not c["missing_evidence"]
+    )
+    failed_or_err = sum(1 for c in cases if c["status"] in {"failed", "error"})
+    blocked_or_pending = sum(
+        1 for c in cases if c["status"] in {"blocked", "flaky", "unknown", "interrupted", "canceled"}
+    )
+    not_run_total = sum(1 for c in cases if c["status"] in {"not_run", "skipped"})
+    design_total = report.get("_design_total")
+    unselected_cnt = len(report.get("_unselected_ids") or [])
+
+    page_title = report.get("title") or f"{report['requirement_id']} 真机验收报告"
+    eyebrow = f"{report['project_id']} / {report['requirement_id']} · {report['version_id']}"
+    device_desc = report.get("device_info") or f"设备 {report['serial']} · {report['app_id']}"
+    scope_prefix = (
+        f"设计 {design_total} 条 · 本次选跑 {metrics['total']} 条（未选跑 {unselected_cnt} 条）"
+        if design_total and unselected_cnt > 0
+        else f"共 {metrics['total']} 条用例"
+    )
+    subtitle = (
+        f"{scope_prefix} · 自动 {metrics['automatic']} 条 · 人工 {metrics['manual']} 条 · "
+        f"{device_desc}"
+    )
+
+    notes_html = "".join(
+        f'<div class="note {"ok" if n["level"] == "ok" else ("bad" if n["level"] == "bad" else "")}">'
+        f'<b>{escape(n["title"])}</b>{escape(n["body"])}</div>'
+        for n in _build_auto_verdict_notes(report)
+    )
+
+    has_p0 = any(c.get("priority") == "P0" for c in cases)
+    filter_buttons = [
+        '<button data-s="all" aria-pressed="true">全部</button>',
+        '<button data-s="todo" aria-pressed="false">需处理</button>',
+        '<button data-s="passed" aria-pressed="false">通过</button>',
+        '<button data-s="failed" aria-pressed="false">未通过</button>',
+        '<button data-s="error" aria-pressed="false">执行异常</button>',
+        '<button data-s="blocked" aria-pressed="false">阻塞/波动</button>',
+        '<button data-s="not_run" aria-pressed="false">未执行/跳过</button>',
+        '<button data-s="auto" aria-pressed="false">自动</button>',
+        '<button data-s="manual" aria-pressed="false">人工</button>',
+    ]
+    if has_p0:
+        filter_buttons.append('<button data-s="p0" aria-pressed="false">P0 未通过</button>')
+
+    body = "".join(render_case(case, compress_images=compress_images) for case in cases)
+
+    meta_items = "".join(
+        f'<div class="meta-item"><span>{title}</span><strong>{escape(str(val))}</strong></div>'
+        for title, val in (
+            ("需求标识", report["requirement_id"]),
+            ("用例修订", report["case_revision"]),
+            ("运行 ID", report["run_id"]),
+            ("发布版本", report["version_id"]),
+            ("应用标识", report["app_id"]),
+            ("执行环境", report["environment_revision"]),
+            ("测试设备", report["serial"]),
+            ("运行状态", f"{report['run_status']}（{completion}）"),
+            ("真实 / 待确认缺陷", f"{metrics['confirmed_defects']} / {metrics['pending_defects']}"),
+        )
+    )
+
+    scope_paragraphs = "".join(
+        f"<p style=\"margin-top:8px;color:#47556d;font-size:14px\">{escape(p)}</p>"
+        for p in (report.get("scope_notes") or [])
+    )
+    gen_time = report.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    return (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>{escape(page_title)}</title>"
+        f"<style>{REPORT_CSS}</style></head><body><main>"
+        f'<header><div class="line"><span class="eyebrow">{escape(eyebrow)}</span>'
+        f'<span class="badge {verdict_cls}">{escape(verdict_text)}</span></div>'
+        f"<h1>{escape(page_title)}</h1>"
+        f"<p>{escape(subtitle)}</p></header>"
+        f'<div class="stats">'
+        f'<div class="tile ok"><span>通过 / 总数</span><b>{passed_total} / {metrics["total"]}</b></div>'
+        f'<div class="tile {"bad" if failed_or_err else ""}"><span>未通过 / 异常</span><b>{failed_or_err}</b></div>'
+        f'<div class="tile {"warn" if blocked_or_pending else ""}"><span>阻塞 / 部分核验</span><b>{blocked_or_pending}</b></div>'
+        f'<div class="tile"><span>未执行 / 跳过</span><b>{not_run_total}</b></div>'
+        f"</div>"
+        f'<p class="muted">自动用例完成 {metrics["completed"]}/{metrics["automatic"]}（执行覆盖率 {cov_str}） · '
+        f'已完成自动用例严格通过率 {percent} · 真实缺陷 {metrics["confirmed_defects"]} 项 · '
+        f'待确认缺陷 {metrics["pending_defects"]} 项 · {completion}</p>'
+        f'<div class="box"><h2>验收判断</h2>{notes_html}</div>'
+        f"<h2>逐项结果</h2>"
+        f'<div class="filters">{"".join(filter_buttons)}'
+        f'<input id="q" type="search" placeholder="搜索用例编号、标题或日志关键词…">'
+        f'<button id="toggle-all" type="button">展开当前</button>'
+        f'<span id="count" class="muted">{len(cases)} 条</span></div>'
+        f"{body}"
+        f'<div class="box"><h2>执行与证据范围</h2>'
+        f'<div class="meta-grid">{meta_items}</div>'
+        f"{scope_paragraphs}"
+        f'<p class="foot muted">'
+        f'制品摘要 SHA-256：<span class="mono">{escape(report["digest"])}</span><br>'
+        f'选跑摘要 SHA-256：<span class="mono">{escape(report["selection_digest"])}</span><br>'
+        f"生成于 {escape(gen_time)}（本地时间） · 全部日志与截图均已内嵌本文件，可离线展开和点击放大。</p>"
+        f"</div></main>"
+        f'<dialog aria-label="点击关闭"><img alt="真机截图放大"></dialog>'
+        f"<script>{REPORT_JS}</script></body></html>\n"
+    )
 
 
 def atomic_write(path, value):
@@ -264,8 +1026,19 @@ def atomic_write(path, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path, help="Frozen report manifest exported by the platform")
+    parser.add_argument("manifest", type=Path, help="Frozen report manifest exported by the platform or runner")
     parser.add_argument("--output-dir", type=Path, default=os.environ.get("WEKNORA_SKILL_OUTPUT_DIR"))
+    parser.add_argument(
+        "--cases",
+        type=Path,
+        default=None,
+        help="Optional cases.json to enrich HTML report with priority badges and step-by-step expected tables",
+    )
+    parser.add_argument(
+        "--no-compress-images",
+        action="store_true",
+        help="Embed original uncompressed Base64 PNGs in report.html instead of JPEG preview thumbnails",
+    )
     args = parser.parse_args()
     try:
         output_dir = args.output_dir or args.manifest.parent
@@ -273,11 +1046,21 @@ def main():
             raw = file.read(MAX_MANIFEST_BYTES + 1)
         if len(raw) > MAX_MANIFEST_BYTES:
             raise ContractError(f"manifest exceeds {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB")
-        report = build_report(json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object))
+        manifest_obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+        report = build_report(manifest_obj)
+
+        # Keep report.json strictly deterministic from manifest; enrich only HTML copy with --cases
+        html_report = report
+        if args.cases is not None:
+            case_meta = load_case_metadata(args.cases)
+            html_report = enrich_report_for_html(report, case_meta)
+
         output_dir.mkdir(parents=True, exist_ok=True)
-        payload = {**report, "cases": [{name: value for name, value in case.items() if name != "screenshot"}
-                                        for case in report["cases"]]}
-        atomic_write(output_dir / "report.html", render_html(report))
+        payload = {
+            **report,
+            "cases": [{name: value for name, value in case.items() if name != "screenshot"} for case in report["cases"]],
+        }
+        atomic_write(output_dir / "report.html", render_html(html_report, compress_images=not args.no_compress_images))
         atomic_write(output_dir / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     except ContractError as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)

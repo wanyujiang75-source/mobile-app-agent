@@ -1,48 +1,69 @@
 ---
 name: app-test-design
-description: Local mobile test case design and contract validation for Codex. Use when turning a PRD or feature requirement into structured, observable mobile test cases (cases.json) with auto/manual classification and verifying schema compliance before running device tests.
+description: Local mobile test case design (powered by generate-test-cases workflow) with 6-field cases.json contract validation, Feishu CLI/MCP PRD extraction, and multi-module sharded merging. Use when turning a PRD or feature requirement into thorough, traceable P0/P1/P2 mobile test cases (cases.json) with auto/manual classification before running device tests.
 ---
 
-# 移动测试用例设计（Codex 本地版）
+# 需求 → 移动可执行测试用例（`generate-test-cases` 内核 + 6 字段 `cases.json` 契约）
 
-将输入需求（PRD、文档或明确变更点）拆分为可执行、可在设备上直接观察预期的结构化测试用例。至少为每个输入需求 ID 提供一条用例；用户指定选跑范围时保留全量用例并标出执行子集。
+把已读需求（飞书 PRD / 画板 / 表格 / 明确变更点）转化为**规则可追溯、按模块分片充分展开、P0/P1/P2 分层立体**的结构化测试用例，严格输出当前统一的 **6 字段 `cases.json`** 契约，无缝衔接 `$app-test-review`、`$app-test-runner` 与 `$app-test-report`。
 
-## 飞书 PRD 提取（飞书 CLI 首选，不可用自动切换飞书 MCP）
+## 一、先确定用例类型（设计与执行解耦）
 
-遇到飞书/Lark 文档或知识库链接时，**优先使用本技能自带的 `scripts/fetch_feishu_prd.py` 提取并清洗需求文档**（默认 `--backend auto`：先走官方 `lark-cli`，CLI 缺失或报错时自动兜底切换到本机飞书 MCP，同样清洗画板大 JSON 后落盘），不要直接开浏览器翻页：
+| 意图 / 档位 | 本轮范围 |
+| --- | --- |
+| 测试人员、常规、完整测试用例；无进一步限定的“生成用例” | **`regular`（默认）**：覆盖完整 **P0 / P1 / P2**（主流程、明确边界、重要异常恢复、关键状态组合、冷启持久化、相关兼容），按风险自然展开，不机械穷举，也**不为了省真机时间而阉割 P1/P2**（执行时再按优先级勾选分批跑测）；**数据埋点/统计上报（TA/GA/Firebase 等事件与用户属性埋点）默认跳过不生成用例**（仅在规则摘要说明已跳过，用户明确要求测埋点时再纳入） |
+| 准入、提测前、开发自测、冒烟、showcase | **`smoke` / `admission`**：正向主流程和主要功能路径，通常约 15–25 条作起点，小需求更少、大需求按模块适量扩展；不默认塞入弱网、崩溃恢复、复杂兼容或埋点核验（需求本身要求时例外） |
+| 只调整已有用例或用户指定数量/格式 | 保持现有范围，只做请求的修订；不擅自切换成完整回归 |
+
+## 二、飞书 PRD 提取（飞书 CLI 首选，不可用自动切换飞书 MCP）
+
+遇到飞书/Lark 文档或知识库链接时，**必须先运行自带脚本提取并清洗正文与内嵌画板**（默认 `--backend auto`：官方 `lark-cli` 首选，CLI 不可用或失败时自动兜底切换本机飞书 MCP），不要直接开浏览器翻页：
 
 ```bash
 python3 <本技能目录>/scripts/fetch_feishu_prd.py "<FEISHU_URL>" --out-dir ./prd
 ```
 
-- 自动输出 `./prd/prd.md`（正文 Markdown + 内嵌画板/思维导图层级树与 `[删除线/已废弃]` 标记 + 流程图连线）、`./prd/prd-meta.json`（含 `backend` 与 `fallback_reason`）和 `./prd/whiteboards/*.md`。
-- 如需画板预览图，追加 `--download-previews`；如需强制验证或指定通道，可传 `--backend cli` 或 `--backend mcp`。
-- 若脚本内 CLI 与 MCP 均失败但当前会话已挂载 `feishu` MCP 工具，优先用会话内 `feishu` MCP 兜底；个人私有文档无权限时先提示 `lark-cli auth login` 再传 `--as user`。
+- 自动输出 `./prd/prd.md`（正文 Markdown + 内嵌画板思维导图层级树、`[删除线/已废弃]` 标记与流程图连线）、`./prd/prd-meta.json` 和 `./prd/whiteboards/*.md`。
+- 如需画板预览图，加 `--download-previews`；如需单张文档配图，用 `lark-cli docs +media-download --token <FILE_TOKEN> --type media --output ./prd/assets/`；私有文档无权限时先 `lark-cli auth login` 再传 `--as user`。
+- 需求读取与取证细则见 [references/source-reading.md](references/source-reading.md)。
 
-## `cases.json` 数据契约
+## 三、核心工作流程（规则账本 → 分模块分片编写 → 合并去重）
 
-`cases.json` 为 JSON 数组（1–100 条），每条包含以下严格字段（不允许额外字段）：
+1. **记录来源与范围**：明确本轮来源、版本、模式（`regular` / `smoke`）、输出位置与排除项。
+2. **读全正文、表格与画板**：通读 `./prd/prd.md` 与所有 `whiteboards/*.md`（含表格、功能图、删除线、版本备注）；仅明确要求结合代码时只读指定仓库并记录路径/行号，不把当前实现误当最终需求。
+3. **整理规则账本（`R01..Rn`）**：将范围内已读规则整理为稳定 ID（`R01`, `R02`, ...）并记录来源位置（章节/画板分支/表格行），分别标记「已明确 / QA 派生 / 待确认 / 排除 / 未读」；**竞品截图、删除线取消项、未来版本严禁并入确定需求；数据埋点/事件上报/用户属性埋点（TA/GA 等）默认归入「排除（按默认口径跳过）」，除非用户明确要求测埋点**。
+4. **按 [references/case-design.md](references/case-design.md) 编写用例（核心提量与原子拆分）**：
+   - **1 个独立验收点 = 1 条原子用例**：禁止把多页面、多规则或“进入 + 切换 + 置顶 + 播放 + 返回”揉进一条大杂烩用例；
+   - **每个模块三层展开**（`regular` 档）：逐模块覆盖 **P0 核心主链路**、**P1 主要功能与边界/异常/冷启持久化/多入口**、**P2 交互容错/弱网断网/连点防重/长页布局/多语言/小组件**（不设 P3；埋点默认跳过）。
+5. **两个及以上独立模块必须按模块分片生成（打破单次输出惰性）**：
+   - 主代理先完成来源阅读与规则账本，再按功能模块切分有界规则，**按模块分别编写（或并行子代理分别编写）独立的 `cases_<module>.json`**（每个分片严格遵守下方 6 字段契约，禁止跨模块省略或偷懒压缩）；
+   - 单模块需求可直接编写 `cases.json`。若合并总数超过 100 条契约上限，按功能模块拆分为多个独立 `cases_batch_*.json` 交付。
+6. **合并、去重与语义审校**：
+   - 用 `scripts/merge_cases.py` 确定性合并全部 `cases_*.json`、复用 `validate_cases.py` 严格校验 6 字段格式、合并完全结构重复项（自动保留最高优先级并合并 `requirement_ids`）并统一顺延编号为 `TC-001..TC-N`（上限 100 条）：
+     ```bash
+     python3 <本技能目录>/scripts/merge_cases.py ./shards/cases_*.json -o cases.json
+     ```
+   - **语义审校与去重**：完全相同的前置/步骤/预期冲突必须合并；**相同动作但不同前置、状态或预期不自动删除**。重点核查：新增/编辑/取消/确认不同入口、保存/冷启重入、临界容量（少于/等于/多于剩余）、Undo/Redo 基线、事件点击/成功/曝光时机。
+7. **契约校验 + 交由 `$app-test-review` 预审定稿**：
+   ```bash
+   python3 <本技能目录>/scripts/validate_cases.py cases.json --requirement-id REQ-001
+   ```
+   多需求可重复传入 `--requirement-id`。校验通过后交由 `$app-test-review` 完成静态质检与单轮语义预审，最终只将**最新定稿版用例清单 + P0/P1/P2 分布统计 + 精简预审摘要**交给人工确认，确认后交 `$app-test-runner` 执行。
+
+## 四、`cases.json` 严格 6 字段数据契约（与执行器/报告器完全兼容）
+
+`cases.json` 为 JSON 数组（1–100 条），每条**严格只允许以下 6 个字段**（不允许额外字段）：
 
 | 字段 | 约束 |
 | --- | --- |
 | `id` | 唯一稳定标识（字母/数字/`_`/`-`，1–64 字符，如 `TC-001`） |
-| `title` | 一句话测试目的（≤ 120 字符） |
-| `priority` | `P0`、`P1`、`P2` 或 `P3` |
+| `title` | 一句话测试目的（≤ 120 字符；建议带清晰模块前缀便于审阅） |
+| `priority` | `P0`、`P1` 或 `P2`（契约兼容 `P3`，常规设计只用 `P0`/`P1`/`P2`） |
 | `mode` | `auto` 或 `manual` |
 | `requirement_ids` | 覆盖的输入需求 ID 非空数组（如 `["REQ-001"]`） |
-| `steps` | 按执行顺序排列的对象数组（1–30 步），每步含 `action` 和 `expected`（各 ≤ 500 字符） |
+| `steps` | 按执行顺序排列的对象数组（1–30 步，单条推荐 2–6 步保持原子性），每步含 `action` 和 `expected`（各 ≤ 500 字符）；**前置条件与测试数据写在第一步 `action` 开头** |
 
 ### `auto` 与 `manual` 划分口径
-- **`auto`**：在当前设备与被测 App 内可观察、可断言的场景（包含常规交互、慢网等待 `extendedWaitUntil`、长页滚动 `scrollUntilVisible`、保留数据冷重启 `stopApp`+`launchApp`、断网切换 `setAirplaneMode`、横竖屏 `setOrientation`）。
-- **`manual`**：主观视觉体验、真实商店扣费/多端切号/第三方回调等本机单设备环境不支持的验证项，需在说明中注明原因。
-- 需求存在影响可观察结果的歧义时，先向用户澄清再定稿。
-
-## 契约校验
-
-写出 `cases.json` 后，运行本技能目录下的 `scripts/validate_cases.py` 确认无格式、重复 ID 或遗漏需求问题：
-
-```bash
-python3 <本技能目录>/scripts/validate_cases.py cases.json --requirement-id REQ-001
-```
-
-多需求时可重复传入 `--requirement-id REQ-001 --requirement-id REQ-002`。校验通过后，先交由 `$app-test-review` 执行极速单轮 AI 预审并产出最新定稿，再将最新版用例清单与精简预审摘要交给用户做人工确认，确认后交由 `$app-test-runner` 执行。
+- **`auto`**：在当前设备与被测 App 内可直接操作并可观测断言的场景（常规交互、点击播放/暂停、慢网等待 `extendedWaitUntil`、长页滚动 `scrollUntilVisible`、保留数据冷重启 `stopApp`+`launchApp`；**断网切换 `setAirplaneMode` 与横竖屏 `setOrientation` 在 Android Maestro 下原生支持，在 iOS legacy WDA 路径不支持，涉及 iOS 请按目标引擎能力归为 `manual` 或标注仅 Android 自动**）。改态用例末尾附恢复原状态步骤。
+- **`manual`**：真实商店扣费、短信/生物识别、多端切号/双机联动、系统桌面/锁屏小组件、旧版覆盖安装、埋点/服务端日志与数据库校验、纯主观音画视觉评估等单机 UI 无法闭环的验证项，并在标题或步骤中注明依赖条件。
+- 需求存在影响可观察结果的歧义时，先记录待确认项或向用户澄清，严禁编造 PRD 未定义的文案、阈值或跳转。

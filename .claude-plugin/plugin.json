@@ -1,0 +1,12 @@
+{
+  "name": "mobile-app-agent",
+  "version": "1.2.1",
+  "description": "本地移动测试插件（支持 Codex / Antigravity / Claude Code）：飞书 CLI+MCP 需求提取、generate-test-cases 分模块分片 P0/P1/P2 用例设计（默认跳过埋点）、AI 单轮预审、agent-device/Maestro/WDA 双引擎真机跑测与离线精装 HTML/JSON 报告。",
+  "author": {
+    "name": "wanyujiang75-source"
+  },
+  "homepage": "https://github.com/wanyujiang75-source/mobile-app-agent",
+  "repository": "https://github.com/wanyujiang75-source/mobile-app-agent",
+  "license": "MIT",
+  "skills": "./skills/"
+}

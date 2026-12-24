@@ -20,9 +20,10 @@ description: Local deterministic mobile QA report generator for Codex. Use when 
 ## 生成命令
 
 ```bash
-python3 <本技能目录>/scripts/build_report.py manifest.json --output-dir ./qa-report
+python3 <本技能目录>/scripts/build_report.py manifest.json --cases cases.json --output-dir ./qa-report
 ```
 
-若省略 `--output-dir`，默认写入 `manifest.json` 同级目录（或 `$WEKNORA_SKILL_OUTPUT_DIR`）。产物为：
-- `report.html`：单文件离线 HTML 报告（内嵌截图与可展开日志、真实/待确认缺陷徽章）
-- `report.json`：不含大体积 Base64 图片的结构化指标与逐例摘要 JSON
+- `--cases cases.json`（可选，推荐）：自动为 HTML 报告补齐每条用例的 `P0–P3` 优先级标签、P0 筛选按钮与「确认版步骤与预期」双列对照表。
+- 若省略 `--output-dir`，默认写入 `manifest.json` 同级目录（或 `$WEKNORA_SKILL_OUTPUT_DIR`）。产物为：
+  - `report.html`：单文件离线精装 HTML 报告（深蓝结论顶栏、4 宫格 KPI、红/橙/绿验收判断卡片、状态/模式/P0 筛选与关键词搜索、紧凑用例卡、步骤对照表、306px 横向截图画廊 + 点击灯箱放大、自动缩图控体积与打印样式）
+  - `report.json`：不含大体积 Base64 图片的结构化指标与逐例摘要 JSON（仍绑定原始 PNG 的 `screenshot_sha256`）

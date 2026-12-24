@@ -1,13 +1,13 @@
-# Mobile App Agent v1.2.1（Codex 本地独立版）
+# Mobile App Agent v1.2.1（Codex / Antigravity / Claude Code 三端通用本地版）
 
-面向 OpenAI Codex（桌面端 & CLI）的本地移动端测试插件与技能套件，**无需部署线上平台**即可在本地完成：
-1. **需求拆解与契约校验**（`app-test-design`）：输出结构化 `cases.json` 并用 `validate_cases.py` 校验；
-2. **极速 AI 预审 + 人工终审**（`app-test-review`）：先运行 `< 0.1s` 静态质检脚本 `lint_cases.py`（抓模糊断言、假 `auto`/假 `manual`、画板噪声/删除线、重复用例、破坏性顺序），再做**最多 1 轮**高信噪比补漏与去重（防拖慢、防膨胀），只将**最新修订版 + 精简预审摘要**交给人工审核确认；
+面向 **OpenAI Codex**、**Antigravity** 与 **Claude Code** 的本地移动端测试插件与技能套件，**无需部署线上平台**即可在本地完成：
+1. **飞书需求清洗 + 分模块用例设计**（`app-test-design`，`generate-test-cases` 内核）：`fetch_feishu_prd.py` 优先走官方 `lark-cli`（不可用自动兜底飞书 MCP），按模块分片生成 P0/P1/P2 原子用例（默认跳过埋点），经 `merge_cases.py` 与 `validate_cases.py` 合并校验为严格 6 字段 `cases.json`；
+2. **极速 AI 预审 + 人工终审**（`app-test-review`）：先运行 `< 0.1s` 静态质检脚本 `lint_cases.py --profile regular`（检查 P0/P1/P2 分层均衡、模糊断言、假 `auto`/假 `manual`、画板噪声/删除线、重复用例、破坏性顺序），再做**最多 1 轮**独立语义审校，只将**最新修订版 + P0/P1/P2 统计 + 精简预审摘要**交给人工确认；
 3. **Android / iOS 真机高速批量执行**（`app-test-runner`）：
    - **极速探索 + 统一 YAML**：探索阶段优先用 [callstack/agent-device](https://github.com/callstack/agent-device) 的 `@ref` 精简快照（省 90%+ Token），统一输出干净通用的标准 **Maestro `.yaml`**（同时向后兼容 `.ad`）；
    - **平台智能双引擎（`--engine auto`）**：Android `.yaml` 优先走更快的 Maestro 2.12.1（含 `--no-reinstall-driver` 与全语法支持，缺 Maestro 时自动走 `agent-device`）；iOS `.yaml` 优先走 `agent-device --maestro` 共享单会话（无需预启动 WDA），遇超子集语法自动单条回退 WDA；
    - 两条路径均遵守 `launch-v1`，每次尝试前重启 App 且不清登录态。断言失败默认复现一次，根据失败现场 PNG 区分 `confirmed_defect` 与 `pending_confirmation`；
-4. **确定性离线验收报告**（`app-test-report`）：从 `manifest.json` 渲染单文件 `report.html` 与结构化 `report.json`。
+4. **精装离线验收报告**（`app-test-report`）：从 `manifest.json`（可选附 `--cases cases.json`）渲染单文件离线 `report.html`（深蓝结论顶栏、KPI 卡、验收判断、筛选搜索、步骤对照表、306px 图廊与点击放大灯箱、自动缩图控体积）与结构化 `report.json`。
 
 ---
 
@@ -30,12 +30,12 @@ cd mobile-app-agent
 bash install.sh
 ```
 
-> `install.sh` 会自动备份原有的 `~/.codex/config.toml`（为 `config.toml.bak_mobile_app_agent`），写入 Skills、自定义 Agent 与本地插件注册，并自动做 TOML/脚本自检。
+> `install.sh` 会自动备份原有的 `~/.codex/config.toml`（为 `config.toml.bak_mobile_app_agent`），写入 Codex Skills/Agent/插件缓存，并**自动检测同步 Antigravity（`~/.gemini/config/plugins/mobile-app-agent`）与 Claude Code（`~/.claude/skills/`）**，最后执行全套脚本自检。
 
-### 方式二：通过 Codex 插件市场直接安装
+### 方式二：通过插件市场直接安装
 
-本仓库已内置 `.codex-plugin/plugin.json` 与 `.agents/plugins/marketplace.json`：
-1. 在 Codex App 打开 **Plugins → Add Marketplace**（或在 CLI 中执行 `/plugins`），填入仓库地址：
+本仓库已内置三端清单：`.codex-plugin/plugin.json`、`.antigravity-plugin/plugin.json`、`.claude-plugin/plugin.json` 与 `.agents/plugins/marketplace.json`：
+1. 在 Codex App 打开 **Plugins → Add Marketplace**（或 Claude Code / Antigravity 插件管理），填入仓库地址：
    `https://github.com/wanyujiang75-source/mobile-app-agent.git`
 2. 安装并启用 **`Mobile App Agent`**。
 
@@ -87,9 +87,10 @@ agent-device plugins add @agent-device/replay @agent-device/maestro
 # 0a. 可选：一键提取并清洗飞书 Wiki/Docx 需求与内嵌画板（优先飞书 CLI，不可用自动兜底飞书 MCP）
 python3 ~/.codex/skills/app-test-design/scripts/fetch_feishu_prd.py "<FEISHU_URL>" --out-dir ./prd
 
-# 0b. 用例契约校验 + 质量静态预审
-python3 ~/.codex/skills/app-test-design/scripts/validate_cases.py cases.json --requirement-id REQ-001 \
-  && python3 ~/.codex/skills/app-test-review/scripts/lint_cases.py cases.json --requirement-id REQ-001 --strict
+# 0b. 多模块分片合并 + 契约校验 + 质量静态预审（regular 检查 P0/P1/P2 分层）
+python3 ~/.codex/skills/app-test-design/scripts/merge_cases.py ./shards/cases_*.json -o cases.json \
+  && python3 ~/.codex/skills/app-test-design/scripts/validate_cases.py cases.json --requirement-id REQ-001 \
+  && python3 ~/.codex/skills/app-test-review/scripts/lint_cases.py cases.json --requirement-id REQ-001 --profile regular --strict
 
 # 1. 查看在线设备和可用引擎
 RUNNER="$HOME/.codex/skills/app-test-runner/scripts/local_device.py"
@@ -109,8 +110,8 @@ python3 "$RUNNER" run-flow --engine auto --platform android --serial "$SERIAL" \
 python3 "$RUNNER" run-suite --engine auto --platform android --serial "$SERIAL" \
   --app-id "$APP_ID" --flows-dir ./flows --out ./artifacts/suite-01
 
-# 5. 生成离线 HTML / JSON 报告
-python3 ~/.codex/skills/app-test-report/scripts/build_report.py ./artifacts/suite-01/manifest.json --output-dir ./qa-report
+# 5. 生成离线精装 HTML / JSON 报告（建议附带 --cases cases.json 展示优先级与步骤对照表）
+python3 ~/.codex/skills/app-test-report/scripts/build_report.py ./artifacts/suite-01/manifest.json --cases cases.json --output-dir ./qa-report
 ```
 
 直接调用 agent-device 时，iOS 用 `--platform ios --udid "$UDID"`；Python 执行器则用 `--platform ios --serial "$UDID"`。仅 legacy iOS 需要 WDA。录制、导出 YAML 和 legacy 探查示例见 [app-test-runner](skills/app-test-runner/SKILL.md)。

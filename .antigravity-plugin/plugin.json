@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mobile-app-agent",
+  "displayName": "Mobile App Agent",
+  "version": "1.2.1",
+  "description": "5 个本地移动测试技能（支持 Codex / Antigravity / Claude Code）：飞书 CLI+MCP 需求清洗、generate-test-cases 分片 P0/P1/P2 用例设计（默认跳过埋点）、AI 单轮预审、agent-device/Maestro/WDA 双引擎真机跑测与离线精装 HTML/JSON 验收报告。",
+  "suggestedPrompts": [
+    "使用 Mobile App Agent 提取飞书 PRD 并生成完整 P0/P1/P2 测试用例与 AI 预审摘要",
+    "使用 Mobile App Agent 在本机真机用 run-suite --engine auto 批量跑测并生成离线 HTML 报告"
+  ],
+  "author": {
+    "name": "wanyujiang75-source",
+    "url": "https://github.com/wanyujiang75-source"
+  },
+  "homepage": "https://github.com/wanyujiang75-source/mobile-app-agent",
+  "repository": "https://github.com/wanyujiang75-source/mobile-app-agent",
+  "keywords": [
+    "mobile-qa",
+    "android",
+    "ios",
+    "maestro",
+    "agent-device",
+    "feishu-cli",
+    "test-cases"
+  ]
+}

@@ -75,6 +75,8 @@ EXCEPTION_COVERAGE_HINTS = re.compile(
 
 MAX_RECOMMENDED_CASES = 80
 MAX_HARD_CASES = 100
+VALID_PRIORITIES = ("P0", "P1", "P2", "P3")
+VALID_PROFILES = ("regular", "smoke", "admission")
 
 
 def _tokenize(text: str) -> set[str]:
@@ -92,17 +94,33 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / union if union else 0.0
 
 
-def lint_cases(cases: Any, requirement_ids: list[str] | None = None) -> dict[str, Any]:
+def lint_cases(
+    cases: Any,
+    requirement_ids: list[str] | None = None,
+    profile: str = "regular",
+) -> dict[str, Any]:
     if not isinstance(cases, list):
         raise ValueError("cases.json root must be a JSON array")
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"unsupported profile: {profile}")
+    effective_profile = "smoke" if profile == "admission" else profile
 
     findings: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     covered_reqs: set[str] = set()
-    case_tokens: list[tuple[str, set[str], str]] = []
+    case_tokens: list[tuple[str, set[str], str, str]] = []
     auto_indices: list[int] = []
     destructive_auto_indices: list[tuple[int, str]] = []
     has_exception_case = False
+    priority_counts: dict[str, int] = {p: 0 for p in VALID_PRIORITIES}
+
+    if not cases:
+        findings.append({
+            "severity": "high",
+            "code": "empty_cases",
+            "case_id": "*",
+            "message": "cases.json 为空数组，至少需要 1 条有效用例",
+        })
 
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
@@ -192,16 +210,31 @@ def lint_cases(cases: Any, requirement_ids: list[str] | None = None) -> dict[str
         if EXCEPTION_COVERAGE_HINTS.search(combined):
             has_exception_case = True
 
-        # Tokenize title + actions for duplicate detection
+        # Tokenize title + actions + expected for duplicate detection (different expected != duplicate!)
         action_sig = "|".join(
             re.sub(r"\s+", "", str(s.get("action") or "").lower())
             for s in steps
             if isinstance(s, dict)
         )
-        dup_basis = title + " " + " ".join(
-            str(s.get("action") or "") for s in steps if isinstance(s, dict)
+        expected_sig = "|".join(
+            re.sub(r"\s+", "", str(s.get("expected") or "").lower())
+            for s in steps
+            if isinstance(s, dict)
         )
-        case_tokens.append((cid, _tokenize(dup_basis), action_sig))
+        dup_basis = title + " " + " ".join(
+            f"{s.get('action', '')} {s.get('expected', '')}" for s in steps if isinstance(s, dict)
+        )
+        case_tokens.append((cid, _tokenize(dup_basis), action_sig, expected_sig))
+
+        if priority in priority_counts:
+            priority_counts[priority] += 1
+        else:
+            findings.append({
+                "severity": "high",
+                "code": "invalid_priority",
+                "case_id": cid,
+                "message": f"用例优先级缺失或非法（{priority!r}），必须为 P0/P1/P2/P3 之一",
+            })
 
         if priority == "P0" and not steps:
             findings.append({
@@ -222,19 +255,19 @@ def lint_cases(cases: Any, requirement_ids: list[str] | None = None) -> dict[str
                 "message": f"以下需求 ID 未被任何用例覆盖: {', '.join(missing)}",
             })
 
-    # 5. Suspected duplicate pairs
+    # 5. Suspected duplicate pairs (preserve same-action cases with different expected outcomes)
     for i in range(len(case_tokens)):
-        cid_a, tok_a, sig_a = case_tokens[i]
+        cid_a, tok_a, sig_a, exp_a = case_tokens[i]
         for j in range(i + 1, len(case_tokens)):
-            cid_b, tok_b, sig_b = case_tokens[j]
+            cid_b, tok_b, sig_b, exp_b = case_tokens[j]
             sim = _jaccard(tok_a, tok_b)
-            same_actions = bool(sig_a) and sig_a == sig_b
-            if sim >= 0.62 or same_actions:
+            same_steps = bool(sig_a) and sig_a == sig_b and exp_a == exp_b
+            if sim >= 0.65 or same_steps:
                 findings.append({
                     "severity": "warning",
                     "code": "suspected_duplicate",
                     "case_id": f"{cid_a},{cid_b}",
-                    "message": f"{cid_a} 与 {cid_b} 高度相似（{'操作步骤完全一致' if same_actions else f'相似度 {sim:.2f}'}），建议合并去重以节省真机执行时间",
+                    "message": f"{cid_a} 与 {cid_b} 高度相似（{'操作与预期完全一致' if same_steps else f'相似度 {sim:.2f}'}），建议合并去重以节省真机执行时间",
                 })
 
     # 6. Destructive auto case ordering (launch-v1 preserves app state)
@@ -252,7 +285,7 @@ def lint_cases(cases: Any, requirement_ids: list[str] | None = None) -> dict[str
                     "message": "破坏性/清态用例（如登出/删号/清缓存）排在其他 auto 用例之前，launch-v1 会保留状态并污染后续用例，建议移至套件末尾",
                 })
 
-    # 7. Exception/boundary coverage reminder
+    # 7. Exception/boundary & P0/P1/P2 layered coverage checks
     if len(cases) >= 4 and not has_exception_case:
         findings.append({
             "severity": "info",
@@ -260,6 +293,55 @@ def lint_cases(cases: Any, requirement_ids: list[str] | None = None) -> dict[str
             "case_id": "*",
             "message": "当前用例疑似全为正向主流程，请快速核对 PRD 是否需要补齐高价值异常/边界/空态/冷启持久化用例",
         })
+
+    if cases and priority_counts["P0"] == 0:
+        findings.append({
+            "severity": "warning",
+            "code": "missing_p0_coverage",
+            "case_id": "*",
+            "message": "当前用例中 P0 数量为 0，请确认核心主链路已标为 P0",
+        })
+
+    if effective_profile == "regular":
+        total = len(cases)
+        p0_cnt = priority_counts["P0"]
+        p1_cnt = priority_counts["P1"]
+        p2_cnt = priority_counts["P2"]
+        if total >= 6 and p1_cnt == 0:
+            findings.append({
+                "severity": "warning",
+                "code": "missing_p1_coverage",
+                "case_id": "*",
+                "message": f"regular 档位下缺少 P1 用例（当前 P0:{p0_cnt} P1:0 P2:{p2_cnt}），请按规则账本补齐边界、异常拦截与冷启持久化用例",
+            })
+        elif total >= 8 and p1_cnt < p0_cnt:
+            findings.append({
+                "severity": "warning",
+                "code": "p1_fewer_than_p0",
+                "case_id": "*",
+                "message": f"regular 档位下 P1 数量少于 P0（P0:{p0_cnt} / P1:{p1_cnt}），请核对各模块是否遗漏边界、异常、状态联动或冷启持久化用例",
+            })
+        if total >= 6 and p2_cnt == 0:
+            findings.append({
+                "severity": "warning",
+                "code": "missing_p2_coverage",
+                "case_id": "*",
+                "message": f"regular 档位下缺少 P2 用例（当前 P0:{p0_cnt} P1:{p1_cnt} P2:0），请补充弱网恢复、连点防重、滚动/布局边界、升级或多语言等 P2 覆盖",
+            })
+        elif total >= 10 and (p2_cnt / total) < 0.20:
+            findings.append({
+                "severity": "warning",
+                "code": "low_p2_coverage",
+                "case_id": "*",
+                "message": f"regular 档位下 P2 占比偏低（仅 {p2_cnt}/{total}，{p2_cnt / total:.0%}；建议 ≥ 20%），请核对是否遗漏交互细节、环境容错或长尾边界用例",
+            })
+        if total >= 10 and (p0_cnt / total) > 0.45:
+            findings.append({
+                "severity": "warning",
+                "code": "p0_heavy_imbalance",
+                "case_id": "*",
+                "message": f"P0 占比过高（{p0_cnt}/{total}，{p0_cnt / total:.0%}，建议 ≤ 45%），疑似未充分展开 P1/P2 或将 P1/P2 全标成 P0，请按模块分层补齐",
+            })
 
     # 8. Bloat guard
     if len(cases) > MAX_HARD_CASES:
@@ -274,7 +356,7 @@ def lint_cases(cases: Any, requirement_ids: list[str] | None = None) -> dict[str
             "severity": "warning",
             "code": "bloat_risk",
             "case_id": "*",
-            "message": f"用例总数 {len(cases)} 偏多（建议 ≤ {MAX_RECOMMENDED_CASES} 条），请检查低价值 P2/P3 冗余以避免真机耗时过长",
+            "message": f"用例总数 {len(cases)} 接近上限（建议 ≤ {MAX_RECOMMENDED_CASES} 条），请检查是否存在同义重复拆分",
         })
 
     high_count = sum(1 for f in findings if f["severity"] == "high")
@@ -285,15 +367,18 @@ def lint_cases(cases: Any, requirement_ids: list[str] | None = None) -> dict[str
 
     return {
         "ok": high_count == 0,
+        "profile": effective_profile,
         "case_count": len(cases),
         "auto_count": auto_count,
         "manual_count": manual_count,
+        "priority_counts": priority_counts,
         "high_count": high_count,
         "warning_count": warning_count,
         "info_count": info_count,
         "fast_pass": high_count == 0 and warning_count == 0,
         "summary": (
-            f"{len(cases)} cases ({auto_count} auto, {manual_count} manual): "
+            f"{len(cases)} cases ({auto_count} auto, {manual_count} manual | "
+            f"P0:{priority_counts['P0']} P1:{priority_counts['P1']} P2:{priority_counts['P2']} P3:{priority_counts['P3']}): "
             f"{high_count} high, {warning_count} warning, {info_count} info"
         ),
         "findings": findings,
@@ -304,13 +389,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Path to cases.json")
     parser.add_argument("--requirement-id", action="append", dest="requirements", help="Expected requirement ID (repeatable)")
+    parser.add_argument(
+        "--profile",
+        choices=VALID_PROFILES,
+        default="regular",
+        help="Coverage profile: regular (default, checks P0/P1/P2 balance) or smoke (P0 + core P1)",
+    )
     parser.add_argument("--strict", action="store_true", help="Exit 1 when any high-severity finding exists")
     args = parser.parse_args()
 
     try:
         raw = args.source.read_text(encoding="utf-8")
         data = json.loads(raw)
-        result = lint_cases(data, args.requirements)
+        result = lint_cases(data, args.requirements, profile=args.profile)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
