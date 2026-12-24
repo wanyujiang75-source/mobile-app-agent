@@ -1238,6 +1238,36 @@ def _encode_png(data: bytes) -> str:
     return encoded
 
 
+def _encode_png_file(path: Path) -> tuple[str, Path]:
+    """Encode a fresh capture, keeping any resized evidence separate from the original."""
+    with path.open("rb") as shot:
+        data = shot.read(MAX_SCREENSHOT_BYTES + 1)
+    if len(data) <= MAX_SCREENSHOT_BYTES:
+        return _encode_png(data), path
+
+    scaled_path = path.with_name(f"{path.stem}.scaled.png")
+    for dim in (1280, 800, 640):
+        scaled_path.unlink(missing_ok=True)
+        result = run_text(["sips", "-Z", str(dim), str(path), "--out", str(scaled_path)], timeout=20.0)
+        if result.code != 0:
+            continue
+        try:
+            with scaled_path.open("rb") as shot:
+                return _encode_png(shot.read(MAX_SCREENSHOT_BYTES + 1)), scaled_path
+        except (OSError, ValueError):
+            continue
+    scaled_path.unlink(missing_ok=True)
+    raise ValueError("empty or oversized screenshot")
+
+
+def _encode_png_with_scale(data: bytes, path: Path) -> tuple[str, Path]:
+    if len(data) <= MAX_SCREENSHOT_BYTES:
+        return _encode_png(data), path
+    if not path.is_file():
+        path.write_bytes(data)
+    return _encode_png_file(path)
+
+
 def _extract_replay_state_dir(result: CmdOut, session: str) -> str:
     """Accept only isolated replay directories reported by agent-device."""
     try:
@@ -1320,11 +1350,11 @@ class _DeviceWorker:
         try:
             if error := _agent_error(result):
                 raise RuntimeError(error)
-            with path.open("rb") as shot:
-                return _encode_png(shot.read(MAX_SCREENSHOT_BYTES + 1))
+            return _encode_png_file(path)[0]
         except (OSError, ValueError, RuntimeError):
             if self.args.platform == "android":
-                return _encode_png(capture_android_png(self.tools["adb"], self.serial, path))
+                png = capture_android_png(self.tools["adb"], self.serial, path)
+                return _encode_png_with_scale(png, path)[0]
             xcrun = self.tools.get("xcrun")
             if self.args.platform != "ios" or not xcrun or self.serial == "booted":
                 raise
@@ -1335,14 +1365,7 @@ class _DeviceWorker:
             result = run_text([xcrun, "simctl", "io", self.serial, "screenshot", str(path)], timeout=20.0)
             if result.code != 0 or not path.is_file():
                 raise RuntimeError(f"simctl screenshot failed: {result.stderr[:500]}")
-            if path.stat().st_size > MAX_SCREENSHOT_BYTES:
-                result = run_text(["sips", "-Z", "640", str(path), "--out", str(scaled_path)], timeout=20.0)
-                if result.code != 0 or not scaled_path.is_file():
-                    raise RuntimeError(f"sips screenshot scaling failed: {result.stderr[:500]}")
-                with scaled_path.open("rb") as shot:
-                    return _encode_png(shot.read(MAX_SCREENSHOT_BYTES + 1))
-            with path.open("rb") as shot:
-                return _encode_png(shot.read(MAX_SCREENSHOT_BYTES + 1))
+            return _encode_png_file(path)[0]
 
     def _retry_if_orphan_claim(self, binary: str, cmd: list[str], own_session: str, timeout: float) -> tuple[CmdOut, str]:
         res = run_text(cmd, timeout=timeout)
@@ -1497,7 +1520,8 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
         shot_path = art_dir / "screenshot.png"
         png_b64 = ""
         try:
-            png_b64 = _encode_png(capture_android_png(adb, serial, shot_path))
+            png = capture_android_png(adb, serial, shot_path)
+            png_b64, shot_path = _encode_png_with_scale(png, shot_path)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             combined += f"\nscreenshot error: {str(exc)[:500]}"
     finally:
@@ -1575,9 +1599,8 @@ def _run_ios_attempt(wda: _LocalWdaClient, flow_text: str, out_dir: Path, attemp
             else:
                 raise ValueError(f"missing WDA argument for {cmd}")
         try:
-            raw_png = wda.screenshot()
-            shot_path.write_bytes(raw_png)
-            png_b64 = _encode_png(raw_png)
+            shot_path.write_bytes(wda.screenshot())
+            png_b64, shot_path = _encode_png_file(shot_path)
         except Exception as exc:
             logs.append(f"screenshot error: {exc}")
     except Exception as exc:

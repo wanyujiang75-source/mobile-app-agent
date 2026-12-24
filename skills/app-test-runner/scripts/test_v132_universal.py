@@ -18,7 +18,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -227,6 +227,82 @@ class DualMetricReportingTests(unittest.TestCase):
         forged_sel = {**manifest, "selection_digest": "0" * 64}
         with self.assertRaisesRegex(build_report.ContractError, "selection_digest"):
             build_report.build_report(forged_sel)
+
+
+class ScreenshotScalingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "screenshot.png"
+        self.scaled = self.root / "screenshot.scaled.png"
+        self.oversized = PNG + b"x" * device.MAX_SCREENSHOT_BYTES
+
+    def test_at_size_limit_encodes_directly_even_without_a_capture_file(self):
+        encoded = base64.b64encode(PNG).decode("ascii")
+        with patch.object(device, "MAX_SCREENSHOT_BYTES", len(PNG)), patch.object(device, "run_text") as run:
+            self.assertEqual(device._encode_png_with_scale(PNG, self.path), (encoded, self.path))
+            self.assertFalse(self.path.exists())
+            self.path.write_bytes(PNG)
+            self.assertEqual(device._encode_png_file(self.path), (encoded, self.path))
+        run.assert_not_called()
+
+    def test_retries_oversized_and_invalid_scaling_outputs_without_touching_original(self):
+        self.path.write_bytes(self.oversized)
+        outputs = {"1280": self.oversized, "800": b"invalid PNG", "640": PNG}
+
+        def simulate(cmd, timeout):
+            Path(cmd[-1]).write_bytes(outputs[cmd[2]])
+            return OK
+
+        with patch.object(device, "run_text", side_effect=simulate) as run:
+            encoded, path = device._encode_png_file(self.path)
+        self.assertEqual(run.call_args_list, [
+            call(["sips", "-Z", dim, str(self.path), "--out", str(self.scaled)], timeout=20.0)
+            for dim in ("1280", "800", "640")
+        ])
+        self.assertEqual(path, self.scaled)
+        self.assertEqual(base64.b64decode(encoded), PNG)
+        self.assertEqual(self.scaled.read_bytes(), PNG)
+        self.assertEqual(self.path.read_bytes(), self.oversized)
+
+    def test_scaling_failure_does_not_use_stale_derived_file(self):
+        self.path.write_bytes(self.oversized)
+        self.scaled.write_bytes(PNG)
+        failures = [device.CmdOut(127, "", "sips not found"), OK, device.CmdOut(124, "", "timed out")]
+        with patch.object(device, "run_text", side_effect=failures) as run:
+            with self.assertRaisesRegex(ValueError, "^empty or oversized screenshot$"):
+                device._encode_png_with_scale(self.oversized, self.path)
+        self.assertEqual(run.call_count, 3)
+        self.assertFalse(self.scaled.exists())
+        self.assertEqual(self.path.read_bytes(), self.oversized)
+
+    def test_android_attempt_attributes_scaled_screenshot_from_bytes_only_capture(self):
+        for attempt, status in enumerate(("passed", "failed"), 1):
+            with self.subTest(status=status):
+                original = self.root / f"attempt-{attempt}" / "screenshot.png"
+                scaled = original.with_name("screenshot.scaled.png")
+
+                def simulate(cmd, timeout):
+                    if cmd[0] == "sips":
+                        self.assertEqual(cmd, ["sips", "-Z", "1280", str(original), "--out", str(scaled)])
+                        self.assertEqual(original.read_bytes(), self.oversized)
+                        scaled.write_bytes(PNG)
+                    if cmd[0] == "maestro" and status == "failed":
+                        return device.CmdOut(1, "", "assertion failed")
+                    return OK
+
+                with (
+                    patch.object(device, "capture_android_png", return_value=self.oversized),
+                    patch.object(device, "run_text", side_effect=simulate),
+                    patch.object(device.time, "sleep"),
+                ):
+                    result = device._run_android_attempt(
+                        {"adb": "adb", "maestro": "maestro"}, "android-1", "com.example",
+                        self.root / "flow.yaml", self.root, attempt, skip_driver_reinstall=False,
+                    )
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["screenshot_path"], str(scaled), result["log"])
+                self.assertEqual(base64.b64decode(result["screenshot"]), scaled.read_bytes())
+                self.assertEqual(original.read_bytes(), self.oversized)
 
 
 class YamlAstPreflightTests(unittest.TestCase):
