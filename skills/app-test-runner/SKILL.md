@@ -72,4 +72,7 @@ python3 "$RUNNER" wda stop --serial "$UDID"
 ## 必须遵守的测试质量红线
 1. **保留登录态（`launch-v1`）**：禁止 YAML 的 `clearState: true`、`- clearState` 或 `.ad` 的 `clearstate`。子流程用静态文件路径或块式 `commands:`，不要动态拼接路径。每条用例与第二次尝试前均重启 App，不清数据；Android 每次尝试后关闭飞行模式并恢复竖屏。
 2. **禁止写死坐标/bounds**：优先用真实控件的引用或稳定的 `id`、`text`。legacy iOS 对简单可见定位优先用原生 predicate，必要时回退 XPath。
-3. **断言失败默认复现一次**：两次失败 → `confirmed_defect`（`reproduced`）；第二次未复现 → `pending_confirmation`（`not_reproduced`）。必须有能归属到失败尝试的 PNG，不能拿第二次成功的截图证明第一次失败。
+3. **断言失败默认复现一次**：两次失败 → `confirmed_defect`（`reproduced`）；第二次通过 → `pending_confirmation`（`not_reproduced`），执行出错 → `pending_confirmation`（`inconclusive`）。交互或定位失败保留现场，跳过自动复现。必须有能归属到失败尝试的 PNG，不能拿第二次成功的截图证明第一次失败。
+4. **先诊断再恢复**：`run-flow` 和 `run-suite` 的 `--error-retries` 默认 1，可设 0、1、2。仅 `transient_infra` 在原引擎重置 Android 驱动、重连 WDA 或重建 agent-device 会话后重试。脚本语法错误 `script_syntax` 和原因未明的超时 `timeout_unknown` 不自动重试，恢复期间不切换引擎。
+5. **现场证据**：Maestro / WDA 在设备可用时用最多 5 秒尽力采集本次尝试的 `failure_ui.json`。单条查看 `result.needs_diagnosis`、`result.screenshot_path` 和 `result.failure_ui_path`，批量查看顶层 `needs_diagnosis` 数组。路径为空表示证据不可用。
+6. **Agent 必须闭环**：有待诊断项时，先核对失败截图和可用的 `failure_ui.json`，结合日志区分产品缺陷与执行方法问题。真实缺陷保留原流程，禁止改写绕过。仅针对执行方法问题优先采用稳定语义选择器、等待、滚动、替代输入或重置前置条件。禁止硬编码坐标、削弱或删除 PRD 断言。保留原始失败证据，另存结果，最多定向重试一轮。

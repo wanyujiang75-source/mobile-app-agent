@@ -135,6 +135,35 @@ class DiscoveryAndRoutingTests(unittest.TestCase):
 
 
 class AndroidFailureTests(unittest.TestCase):
+    def test_timeout_retains_bounded_partial_output(self):
+        for stdout, stderr, expected_out, expected_err in (
+            (b"x" * 4000 + b"\xff", "y" * 4001, "x" * 3999 + "�", "y" * 4000 + "\n"),
+            ("last step", b"\xff", "last step", "�\n"),
+            (None, None, "", ""),
+        ):
+            with self.subTest(stderr_type=type(stderr)):
+                error = subprocess.TimeoutExpired(["maestro"], 180, output=stdout, stderr=stderr)
+                with patch.object(subprocess, "run", side_effect=error):
+                    self.assertEqual(device.run_text(["maestro"], 180),
+                                     device.CmdOut(124, expected_out, expected_err + "command timed out after 180s"))
+
+    def test_diagnosis_priority_and_warning_filter(self):
+        examples = {
+            "script_syntax": "Parsing Failed\nUNAVAILABLE",
+            "evidence_missing": "No attributable failed screenshot\nUNAVAILABLE",
+            "transient_infra": "WDA request GET /source failed: command timed out",
+            "timeout_unknown": "FAIL assertVisible\nTimeoutExpired",
+            "business_assertion": "Element not found\nwait_deadline_exceeded",
+            "locator_or_interaction": "FAIL tapOn target missing",
+            "unknown": "Warning: Element not found: is not visible\nTap on (Optional) ... WARNED",
+        }
+        self.assertEqual(set(examples), device.DIAGNOSIS_KINDS)
+        for kind, log in examples.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(device._diagnose_failure("error", log), kind)
+                self.assertEqual(device._diagnose_failure("passed", log), "")
+
+
     def test_infrastructure_takes_priority_over_assertions(self):
         for error in (
             "Parsing Failed", "command timed out after 180.0s", "TimeoutExpired",
@@ -181,6 +210,9 @@ class ExecutionTests(unittest.TestCase):
         self.wda = self.enterContext(patch.object(device, "_LocalWdaClient"))
         self.wda.return_value.find_elements.return_value = ["anchor"]
         self.wda.return_value.screenshot.return_value = PNG
+        self.wda.return_value.udid = "D1"
+        self.wda.return_value.session_id = "active"
+        self.wda.return_value.source.return_value = '<XCUIElementTypeButton visible="true" label="Home"/>'
         self.restore = self.enterContext(patch.object(device, "_restore_android_device_state"))
         self.adb_shot = self.enterContext(patch.object(device, "capture_android_png", return_value=PNG))
         self.run = self.enterContext(patch.object(device, "run_text", side_effect=self.simulate))
@@ -295,10 +327,198 @@ class ExecutionTests(unittest.TestCase):
         self.flow("A.yaml")
         self.flow("B.yaml")
         self.replays = [failure("SESSION_LOST", "daemon stopped"), OK]
-        _, cases = self.suite(expected=1)
+        _, cases = self.suite("--error-retries", "0", expected=1)
         self.assertEqual([c["status"] for c in cases], ["error", "passed"])
         self.assertEqual([c[1] for c in self.commands() if c[1] != "screenshot"],
                          ["open", "replay", "open", "replay", "close"])
+
+    def test_agent_recovers_on_same_engine_with_new_session(self):
+        self.flow("A.yaml")
+        self.replays = [failure("SESSION_LOST", "daemon stopped"), OK]
+        summary, cases = self.suite("--error-retries", "1")
+        self.assertEqual(summary["engines_used"], ["agent-device"])
+        self.assertEqual(summary["needs_diagnosis"], [])
+        self.assertEqual(cases[0]["status"], "passed")
+        self.assertNotIn("diagnosis", cases[0])
+        self.assertIn("[Recovery: agent-session-reset] [Attempt 2 (error-retry): passed]", cases[0]["log"])
+        opens = [cmd for cmd in self.commands() if cmd[1] == "open"]
+        self.assertEqual(len({cmd[cmd.index("--session") + 1] for cmd in opens}), 2)
+        self.wda.assert_not_called()
+
+    def test_recovery_then_reproduction_uses_actual_attempt_numbers(self):
+        self.replays = [failure("DEVICE_IN_USE", "busy"), ASSERTION, ASSERTION]
+        result = self.execute("run-flow", "--flow", self.flow("A.yaml"), expected=1)["result"]
+        self.assertEqual(result["defect_label"], "confirmed_defect")
+        self.assertEqual(result["reproduction_attempts"], 2)
+        self.assertIn("[Attempt 2: failed] [Attempt 3: failed]", result["log"])
+        self.assertIn("attempt-2", result["screenshot_path"])
+        self.assertEqual([cmd[1] for cmd in self.commands()].count("close"), 2)
+
+    def test_recovery_guard_rejects_missing_retry_screenshot(self):
+        self.replays = [failure("SESSION_LOST", "daemon stopped"), ASSERTION, OK]
+        self.shots = [OK, failure("SCREENSHOT_ERROR", "capture unavailable")]
+        result = self.execute("run-flow", "--flow", self.flow("A.yaml"), expected=1)["result"]
+        self.assertEqual(result["diagnosis"], "evidence_missing")
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(result["has_screenshot"])
+        self.assertEqual(result["screenshot_path"], "")
+        self.assertEqual(len(self.replays), 1)
+
+    def test_recovery_limit_and_no_capability_fallback_on_retry(self):
+        self.replays = [failure("DEVICE_IN_USE", "busy")] * 2 + [failure("REPLAY_ERROR", "unsupported command")]
+        result = self.execute("run-flow", "--error-retries", "2", "--flow", self.flow("A.yaml"),
+                              expected=1)["result"]
+        self.assertEqual(result["log"].count("[Recovery: agent-session-reset]"), 2)
+        self.assertEqual(result["diagnosis"], "unknown")
+        self.wda.assert_not_called()
+
+    def test_android_recovery_reinstalls_driver(self):
+        replies = [device.CmdOut(1, "UNAVAILABLE", ""), OK]
+
+        def simulate(args, timeout=15):
+            return replies.pop(0) if args[0] == "maestro" else self.simulate(args, timeout)
+
+        self.run.side_effect = simulate
+        with patch.object(device, "android_maestro_driver_ready", return_value=True):
+            result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android")["result"]
+        first, second = self.commands("maestro")
+        self.assertIn("--no-reinstall-driver", first)
+        self.assertIn("--no-reinstall-driver", second)
+        self.assertTrue(result["skip_driver_reinstall"])
+        self.assertIn("android-driver-reset", result["log"])
+        stops = [cmd[-1] for cmd in self.commands("adb") if "force-stop" in cmd]
+        self.assertEqual(stops[3:6], ["dev.mobile.maestro.test", "dev.mobile.maestro", "com.example"])
+
+    def test_android_driver_recovery_reinstalls_only_when_package_missing(self):
+        replies = [device.CmdOut(1, "UNAVAILABLE: transport closed", ""), OK]
+
+        def simulate(args, timeout=15):
+            return replies.pop(0) if args[0] == "maestro" else self.simulate(args, timeout)
+
+        self.run.side_effect = simulate
+        with patch.object(device, "android_maestro_driver_ready", side_effect=[True, False]):
+            result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android")["result"]
+        first, second = self.commands("maestro")
+        self.assertIn("--no-reinstall-driver", first)
+        self.assertNotIn("--no-reinstall-driver", second)
+        self.assertFalse(result["skip_driver_reinstall"])
+
+    def test_maestro_unavailable_hint_is_not_misclassified_as_transient_infra(self):
+        log = (
+            'Assert that "艾玛·弗罗斯特" is visible... FAILED\n'
+            'Assertion is false: "艾玛·弗罗斯特" is visible\n'
+            'Possible causes:\n'
+            '- Element may be temporarily unavailable due to loading state\n'
+        )
+        self.assertEqual(device._diagnose_failure("failed", log), "business_assertion")
+        self.assertEqual(device._classify_android_failure(log), "failed")
+
+    def test_wda_recovery_reconnects(self):
+        self.wda.return_value.relaunch.side_effect = [RuntimeError("WDA error: stale session"), None]
+        result = self.execute("run-flow", "--engine", "legacy", "--flow", self.flow("A.yaml"))["result"]
+        self.assertEqual(self.wda.call_count, 2)
+        self.assertEqual(self.wda.return_value.close.call_count, 2)
+        self.assertIn("ios-wda-reconnect", result["log"])
+
+    def test_syntax_and_timeout_do_not_retry(self):
+        for log, kind in [("Parsing Failed", "script_syntax"), ("command timed out", "timeout_unknown")]:
+            with self.subTest(kind=kind):
+                self.replays = [device.CmdOut(124, "step 4", log), OK]
+                result = self.execute("run-flow", "--flow", self.flow("A.yaml"), expected=1)["result"]
+                self.assertEqual(result["diagnosis"], kind)
+                self.assertTrue(result["needs_diagnosis"])
+                self.assertEqual(len(self.replays), 1)
+
+    def test_locator_failure_keeps_first_evidence_and_portable_manifest(self):
+        self.flow("A.yaml", "---\n- tapOn: Missing\n")
+        self.wda.return_value.find_elements.return_value = []
+        summary, cases = self.suite("--engine", "legacy", expected=1)
+        case = cases[0]
+        self.assertEqual(case["status"], "failed")
+        self.assertEqual(case["diagnosis"], "locator_or_interaction")
+        self.assertTrue(case["needs_diagnosis"])
+        self.assertFalse({"defect_label", "reproduction_status", "reproduction_attempts", "failure_ui_path"} & case.keys())
+        self.wda.return_value.relaunch.assert_called_once()
+        self.assertLessEqual(self.wda.return_value.source.call_args.kwargs["timeout"], 4.0)
+        entry, = summary["needs_diagnosis"]
+        self.assertEqual(Path(entry["screenshot_path"]).read_bytes(), PNG)
+        tree = json.loads(Path(entry["failure_ui_path"]).read_text())
+        self.assertEqual(tree["nodes"][0]["label"], "Home")
+        self.assertEqual(tree["platform"], "ios")
+        self.assertEqual(json.loads((self.out / "A/A_result.json").read_text()), case)
+
+    def test_inconclusive_reproduction_preserves_original_failure(self):
+        self.replays = [failure("ASSERTION_FAILED", "wait timed out"), failure("SESSION_LOST", "daemon stopped")]
+        result = self.execute("run-flow", "--flow", self.flow("A.yaml"), expected=1)["result"]
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["diagnosis"], "business_assertion")
+        self.assertEqual(result["reproduction_status"], "inconclusive")
+        self.assertEqual(result["defect_label"], "pending_confirmation")
+        self.assertEqual(result["reproduction_attempts"], 2)
+        self.assertTrue(result["needs_diagnosis"])
+        self.assertIn("attempt-1", result["screenshot_path"])
+        self.assertNotIn("[Recovery:", result["log"])
+
+    def test_android_snapshot_order_unique_path_and_timeout(self):
+        events = []
+        paths = []
+
+        def simulate(args, timeout=15):
+            if args[0] == "maestro":
+                return device.CmdOut(1, 'Tap on "Home"... FAILED', "")
+            if "force-stop" in args:
+                events.append(args[-1])
+            if "uiautomator" in args:
+                events.append("dump")
+                paths.append(args[-1])
+                self.assertLessEqual(timeout, 5.0)
+                return device.CmdOut(124, "", "timeout") if len(paths) == 2 else OK
+            if "cat" in args:
+                events.append("cat")
+                return device.CmdOut(0, '<node text="Home"/>', "")
+            if "rm" in args:
+                events.append("rm")
+            return OK
+
+        self.run.side_effect = simulate
+        self.restore.side_effect = lambda *args: events.append("restore")
+        for expected in ("ok", "timeout"):
+            result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android", expected=1)["result"]
+            tree = json.loads(Path(result["failure_ui_path"]).read_text())
+            self.assertEqual(tree["capture_status"], expected)
+            self.assertEqual(tree["node_count"], int(expected == "ok"))
+            self.assertEqual(result["status"], "failed")
+        self.assertEqual(events, ["com.example", "dev.mobile.maestro.test", "dev.mobile.maestro",
+                                  "dump", "cat", "rm", "restore", "com.example", "dev.mobile.maestro.test",
+                                  "dev.mobile.maestro", "dump", "restore"])
+        self.assertNotEqual(*paths)
+        self.assertRegex(paths[0], r"^/sdcard/mqa_fail_\d+_[a-f0-9]{8}\.xml$")
+
+    def test_snapshot_budget_exhaustion_skips_cat_and_cleanup(self):
+        now = 0.0
+
+        def dump(args, timeout):
+            nonlocal now
+            now = 5.0
+            return OK
+
+        self.run.side_effect = dump
+        with patch.object(device.time, "monotonic", side_effect=lambda: now):
+            path = device._capture_failure_ui_snapshot(self.root, serial="D1", adb="adb")
+        self.assertEqual(json.loads(Path(path).read_text())["capture_status"], "timeout")
+        self.assertEqual(len(self.commands("adb")), 1)
+
+    def test_snapshot_empty_unavailable_and_truncation(self):
+        wda = self.wda.return_value
+        for source, expected in (("<root/>", "empty"), (RuntimeError("offline"), "unavailable"),
+                                 ("<root>" + '<node visible="true" label="Home"/>' * 181 + "</root>", "ok")):
+            with self.subTest(expected=expected):
+                wda.source.side_effect = [source]
+                path = device._capture_failure_ui_snapshot(self.root, serial="D1", wda=wda)
+                tree = json.loads(Path(path).read_text())
+                self.assertEqual(tree["capture_status"], expected)
+                self.assertEqual(tree["truncated"], expected == "ok")
+                self.assertEqual(tree["node_count"], 180 if expected == "ok" else 0)
 
     def test_single_android_flow_restores_per_attempt_and_falls_back_to_adb_screenshot(self):
         self.replays = [ASSERTION, OK]
@@ -379,7 +599,8 @@ class ExecutionTests(unittest.TestCase):
                                    ("C.yaml", "auto", "SESSION_LOST")):
             with self.subTest(name=name):
                 self.replays = [failure(code, "cannot replay")]
-                result = self.execute("run-flow", "--engine", engine, "--flow", self.flow(name), expected=1)["result"]
+                result = self.execute("run-flow", "--engine", engine, "--error-retries", "0",
+                                      "--flow", self.flow(name), expected=1)["result"]
                 self.assertEqual(result["status"], "error")
         self.wda.assert_not_called()
 
@@ -415,6 +636,7 @@ class ExecutionTests(unittest.TestCase):
         result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android", expected=1)["result"]
         self.assertEqual(result["status"], "error")
         self.assertEqual(len(self.commands("maestro")), 1)
+        self.assertEqual(result["diagnosis"], "script_syntax")
 
     def test_legacy_reproduction_does_not_repeat_failed_capability_probe(self):
         self.replays = [failure("UNSUPPORTED_OPERATION", "unsupported Maestro field")]
@@ -482,6 +704,8 @@ class ExecutionTests(unittest.TestCase):
         _, cases = self.suite(expected=1)
         self.assertEqual(cases[0]["status"], "error")
         self.assertNotIn("defect_label", cases[0])
+        self.assertEqual(cases[0]["diagnosis"], "evidence_missing")
+        self.assertEqual(len(self.replays), 1)
 
 
 class Tier2LimitContractTests(unittest.TestCase):

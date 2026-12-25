@@ -44,7 +44,10 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
        --flows-dir ./flows --out ./artifacts/suite-01
      ```
    - **`auto` 平台智能路由**：Android `.yaml` 已装 Maestro 时直走更快的 Maestro 2.12.1（含 `--no-reinstall-driver` 与全语法支持），缺 Maestro 时走 `agent-device --maestro`；iOS `.yaml` 优先走 `agent-device --maestro`（单设备共享 1 个常驻会话），超子集命令或缺失插件自动回退 `legacy` WDA。
-   - 遵守 `launch-v1`：每条及复现前重启 App，严禁清除数据。断言失败在原引擎自动复现一次，依据失败现场 PNG 区分 `confirmed_defect` 与 `pending_confirmation`。审核增量写入的 `manifest.json`，不把执行错误算成产品缺陷。
+   - 遵守 `launch-v1`：每条及复现前重启 App，严禁清除数据。断言失败在原引擎自动复现一次，依据失败现场 PNG 区分 `confirmed_defect` 与 `pending_confirmation`。复现受阻时标记 `inconclusive`。审核增量写入的 `manifest.json`，不把执行错误算成产品缺陷。
+   - `run-flow` 和 `run-suite` 的 `--error-retries` 默认 1（可设 0、1、2），仅对 `transient_infra` 在原引擎重置驱动或会话后重试。禁止盲目切换引擎或重试 `script_syntax`、`timeout_unknown`。
+   - Maestro / WDA 在设备可用时用最多 5 秒尽力采集 `failure_ui.json`。检查 `run-flow` 的 `result.needs_diagnosis` 或 `run-suite` 的顶层 `needs_diagnosis` 数组，按 `screenshot_path` 和 `failure_ui_path` 找到现场证据。
+   - **Agent 必须闭环**：有待诊断项时先查看失败截图和可用的 `failure_ui.json`，结合日志区分产品缺陷与执行方法问题。真实缺陷禁止改写流程绕过。执行方法问题优先使用稳定语义选择器、等待、滚动、替代输入或重置前置条件。禁止硬编码坐标、削弱或删除 PRD 断言。保留原始失败证据，另存结果，最多定向重试一轮。
    - **并发护栏**：`--serials id1,id2` 分片并发仅限**只读/无状态用例**或**不同测试账号设备**，同账号写数据场景严禁开启。
 5. **阶段五 · 离线报告（`$app-test-report`）**：
    - 直接用 `run-suite` 产出的 `manifest.json`（建议同时传入 `--cases cases.json` 展示优先级与步骤对照表）渲染交付件：

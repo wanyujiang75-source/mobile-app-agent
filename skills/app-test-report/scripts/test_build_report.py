@@ -76,6 +76,61 @@ def base_manifest() -> dict:
 
 
 class BuildReportTests(unittest.TestCase):
+    def test_diagnosis_contract_and_inconclusive_reproduction(self):
+        manifest = base_manifest()
+        case = manifest["cases"][1]
+        case.update(diagnosis="business_assertion", needs_diagnosis=True,
+                    defect_label="pending_confirmation", reproduction_status="inconclusive")
+        report = mod.build_report(manifest)
+        self.assertEqual(report["metrics"]["pending_defects"], 1)
+        self.assertEqual(report["metrics"]["confirmed_defects"], 0)
+        html = mod.render_html(report, compress_images=False)
+        for label in ("待确认 · 复现受阻", "待诊断 · 需分析现场", "业务断言失败", "1 条用例待诊断"):
+            self.assertIn(label, html)
+        self.assertNotIn("待确认 · 二次未复现", html)
+        for key, bad in (("diagnosis", "other"), ("diagnosis", None), ("diagnosis", []),
+                         ("needs_diagnosis", 1), ("needs_diagnosis", "true"), ("needs_diagnosis", None),
+                         ("defect_label", "confirmed_defect"), ("reproduction_status", "unknown")):
+            with self.subTest(key=key, bad=bad):
+                invalid = {**manifest, "cases": [{**case, key: bad}]}
+                with self.assertRaises(mod.ContractError):
+                    mod.build_report(invalid)
+
+    def test_diagnosis_executive_rows_and_verdict(self):
+        manifest = base_manifest()
+        case = manifest["cases"][1]
+        for key in mod.REPRODUCTION_FIELDS:
+            del case[key]
+        case.update(diagnosis="locator_or_interaction", needs_diagnosis=True)
+        report = mod.build_report(manifest)
+        row, = mod._auto_executive_rows(report["cases"], "defects")
+        self.assertEqual(row["category"], "待诊断交互失败")
+        self.assertFalse(row["confirmed"])
+        self.assertIn("待诊断交互失败", mod.render_html(report, compress_images=False))
+        for status in ("blocked", "error"):
+            for kind in mod.DIAGNOSIS_LABELS:
+                with self.subTest(status=status, kind=kind):
+                    issue = {**case, "status": status, "diagnosis": kind, "log": "UNAVAILABLE"}
+                    row, = mod._auto_executive_rows([issue], "execution_issues")
+                    expected = "system_error" if kind in {"script_syntax", "transient_infra", "evidence_missing"} else "needs_review"
+                    self.assertEqual(row["judgment"], expected)
+        manifest.update(run_status="passed", cases=[manifest["cases"][0]])
+        manifest["cases"][0]["needs_diagnosis"] = True
+        report = mod.build_report(manifest)
+        report["summary_notes"] = [{"level": "ok", "title": "自定义", "body": "说明"}]
+        html = mod.render_html(report, compress_images=False)
+        self.assertIn("1 条用例待诊断", html)
+        self.assertNotIn(">验收通过<", html)
+
+    def test_recovery_framing_only_filtered_from_summary(self):
+        manifest = base_manifest()
+        case = manifest["cases"][1]
+        case["log"] = "真实现场\n[Recovery: agent-session-reset]\n[Attempt 2 (error-retry): error]"
+        report = mod.build_report(manifest)
+        self.assertEqual(mod._derive_case_summary(report["cases"][1]), "真实现场")
+        self.assertIn(case["log"], mod.render_html(report, compress_images=False))
+        self.assertNotIn("diagnosis", report["cases"][1])
+
     def test_summary_ignores_optional_warnings_and_boilerplate_but_preserves_log(self):
         manifest = base_manifest()
         case = manifest["cases"][1]

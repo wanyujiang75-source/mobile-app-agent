@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import shutil
@@ -87,17 +88,43 @@ ASSERTION_RE = re.compile(
 ANDROID_WARNING_RE = re.compile(
     r"^\s*Warning:\s*Element not found|Tap on \(Optional\).*\bWARNED\b|^\s*WARNED\b", re.I
 )
-ANDROID_ERROR_RE = re.compile(
-    r"Parsing Failed|command timed out|TimeoutExpired|io\.grpc\.StatusRuntimeException|\bUNAVAILABLE\b"
-    r"|Command failed \((?:tcp:|host:transport:)|device '.*' not found|adb server|unable to connect|No space left",
+DIAGNOSIS_NOISE_RE = re.compile(
+    r"^\s*(?:Possible causes:|- Element selector|- Element may be|- This could be a real regression"
+    r"|==== Debug output|Assertion '.*' failed\. Check the UI hierarchy)",
     re.I,
 )
-ANDROID_FAILURE_RE = re.compile(
-    r"Assertion is false|Assertion '.*' failed|Assert that .* FAILED\b"
-    r"|Tap on (?!\s*\(Optional\)).* FAILED\b|(?:Scroll|Input text).* FAILED\b"
-    r"|Element not found|is not visible|is visible\.\.\. FAILED",
-    re.I,
-)
+DIAGNOSIS_PATTERNS = {
+    "script_syntax": r"Parsing Failed|unsupported WDA (?:syntax|command|inline fields|flow hooks)"
+                     r"|no executable WDA steps|launch-v1 requires clearState: false|missing WDA argument",
+    "evidence_missing": r"No attributable .* screenshot",
+    "transient_infra": r"io\.grpc\.StatusRuntimeException|(?-i:\bUNAVAILABLE\b)"
+                       r"|Command failed \((?:tcp:|host:transport:)|device '.*' not found|adb server"
+                       r"|unable to connect|WDA request .* failed|WDA error:|DEVICE_IN_USE|SESSION_NOT_FOUND"
+                       r"|session.*lost|No space left",
+    "timeout_unknown": r"command timed out|TimeoutExpired",
+    "business_assertion": r"Assertion is false|Assertion '.*' failed|Assert that .* FAILED\b"
+                          r"|FAIL assertVisible|FAIL assertNotVisible|wait[ _-]deadline[ _-]exceeded"
+                          r"|wait timed out|maestro[ _-]test[ _-]failure|(?:not )?visible condition did not match"
+                          r"|is not visible|is visible\.\.\. FAILED",
+    "locator_or_interaction": r"Tap on (?!\s*\(Optional\)).* FAILED\b|FAIL tapOn target missing"
+                              r"|FAIL inputText|(?:Scroll|Input text).* FAILED\b|Element not found|element_not_found",
+}
+DIAGNOSIS_KINDS = frozenset((*DIAGNOSIS_PATTERNS, "unknown"))
+
+
+def _diagnose_failure(status: str, log: str) -> str:
+    if status == "passed":
+        return ""
+    lines = [
+        line for line in log.splitlines()
+        if not ANDROID_WARNING_RE.search(line) and not DIAGNOSIS_NOISE_RE.search(line)
+    ]
+    for kind, pattern in DIAGNOSIS_PATTERNS.items():
+        if any(re.search(pattern, line, re.I) for line in lines):
+            return kind
+    return "unknown"
+
+
 FLOW_SUFFIXES = {".ad", ".yaml", ".yml"}
 ENGINES = ("auto", "agent-device", "legacy")
 FOREGROUND_RE = re.compile(
@@ -147,8 +174,15 @@ def run_text(args: list[str], timeout: float = 15.0) -> CmdOut:
             errors="replace",
         )
         return CmdOut(proc.returncode, proc.stdout, proc.stderr)
-    except subprocess.TimeoutExpired:
-        return CmdOut(124, "", f"command timed out after {timeout}s")
+    except subprocess.TimeoutExpired as exc:
+        def tail(value):
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", errors="replace")
+            return (value or "")[-4000:]
+
+        stderr = tail(exc.stderr)
+        message = f"command timed out after {timeout}s"
+        return CmdOut(124, tail(exc.stdout), f"{stderr}\n{message}" if stderr else message)
     except OSError as exc:
         return CmdOut(127, "", str(exc))
 
@@ -875,8 +909,8 @@ class _LocalWdaClient:
         self._req("POST", f"/session/{self.session_id}/wda/apps/launch", {"bundleId": self.bundle_id}, timeout=15.0)
         time.sleep(0.8)
 
-    def source(self) -> str:
-        return str(self._req("GET", f"/session/{self.session_id}/source")["value"])
+    def source(self, *, timeout: float = 12.0) -> str:
+        return str(self._req("GET", f"/session/{self.session_id}/source", timeout=timeout)["value"])
 
     def screenshot(self) -> bytes:
         raw = base64.b64decode(self._req("GET", f"/session/{self.session_id}/screenshot")["value"])
@@ -1049,6 +1083,8 @@ def _resolve_engine(requested: str, flow_path: Path, flow_text: str, tools: dict
 
 def _agent_error(result: CmdOut) -> str:
     """Both the process and the JSON envelope must indicate success."""
+    if result.code == 124:
+        return (result.stdout + "\n" + result.stderr).strip()
     try:
         response = json.loads(result.stdout.strip() or result.stderr)
     except ValueError:
@@ -1152,6 +1188,26 @@ class _DeviceWorker:
         if self.shared_wda is not None:
             self.shared_wda.close()
 
+    def recover_for_retry(self, engine: str, diagnosis: str) -> str:
+        if diagnosis != "transient_infra":
+            raise ValueError("recovery requires a transient infrastructure failure")
+        if engine == "agent-device":
+            self._close_agent_session()
+            self.session = ""
+            return "agent-session-reset"
+        if self.args.platform == "android":
+            adb = self.tools["adb"]
+            for package in ("dev.mobile.maestro.test", "dev.mobile.maestro", self.args.app_id):
+                run_text([adb, "-s", self.serial, "shell", "am", "force-stop", package], timeout=3.0)
+            # Keep --no-reinstall-driver whenever both driver packages are installed
+            # (reinstalling on ColorOS/MIUI/OriginOS triggers blocking USB install prompts).
+            self.skip_reinstall = bool(adb and android_maestro_driver_ready(adb, self.serial))
+            return "android-driver-reset"
+        if self.shared_wda is not None:
+            self.shared_wda.close()
+            self.shared_wda = None
+        return "ios-wda-reconnect"
+
     def _screenshot(self, path: Path, *, session: str = "", state_dir: str = "") -> str:
         # Never attribute a previous run's file to this attempt.
         path.unlink(missing_ok=True)
@@ -1173,7 +1229,7 @@ class _DeviceWorker:
     def _retry_if_orphan_claim(self, binary: str, cmd: list[str], own_session: str, timeout: float) -> tuple[CmdOut, str]:
         res = run_text(cmd, timeout=timeout)
         error = _agent_error(res)
-        if error and "DEVICE_IN_USE" in error:
+        if error and "DEVICE_IN_USE" in error and _diagnose_failure("error", error) == "transient_infra":
             orphan = re.search(r'"(mobile-[0-9a-f]{32})"', error)
             if orphan and orphan.group(1) != own_session:
                 run_text([binary, "close", "--session", orphan.group(1), "--json"], timeout=15.0)
@@ -1216,26 +1272,37 @@ class _DeviceWorker:
                 launch = [binary, "open", self.args.app_id, *target, "--relaunch", "--no-snapshot", "--json"]
                 _, error = self._retry_if_orphan_claim(binary, launch, active_session, timeout=120.0)
                 if error:
-                    return {"status": "error", "log": f"agent-device open: {error[:4000]}", "screenshot": ""}
+                    if re.search(r"SESSION_(?:LOST|NOT_FOUND)", error, re.I):
+                        self.session = ""
+                    return {"status": "error", "log": f"agent-device open: {error[-8100:]}", "screenshot": ""}
                 replay = [binary, "replay", str(flow_path), "--maestro", *target, "--timeout", "180000", "--json"]
                 replay_res = run_text(replay, timeout=190.0)
                 error = _agent_error(replay_res)
                 replay_state_dir = _extract_replay_state_dir(replay_res)
 
-            log = f"agent-device replay: {error[:4000] or 'passed'}"
+            log = f"agent-device replay: {error[-8100:] or 'passed'}"
             png = ""
             try:
                 png = self._screenshot(path, session=active_session, state_dir=replay_state_dir)
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 log += f"\nscreenshot error: {str(exc)[:500]}"
             status = "passed"
+            diagnosis = ""
             unsupported = False
             if error:
+                status = "error"
                 unsupported = bool(UNSUPPORTED_RE.search(error)) and not error.upper().startswith("ASSERTION")
-                status = "failed" if not unsupported and ASSERTION_RE.search(error) else "error"
+                diagnosis = _diagnose_failure("error", error)
+                if diagnosis in {"business_assertion", "locator_or_interaction"} or (
+                    diagnosis == "unknown" and ASSERTION_RE.search(error)
+                ):
+                    status = "failed"
+                if diagnosis == "transient_infra" and re.search(r"SESSION_(?:LOST|NOT_FOUND)", error, re.I):
+                    self.session = ""
             return {
                 "status": status, "log": log, "screenshot": png,
                 "screenshot_path": str(path) if png else "", "unsupported": unsupported,
+                "diagnosis": diagnosis,
             }
         finally:
             if native_ad and active_session:
@@ -1266,15 +1333,80 @@ class _DeviceWorker:
 
 def _classify_android_failure(combined: str) -> str:
     """Only reproduce concrete Maestro failures, never a broken script or connection."""
-    lines = [line for line in combined.splitlines() if not ANDROID_WARNING_RE.search(line)]
-    if any(ANDROID_ERROR_RE.search(line) for line in lines):
-        return "error"
-    for line in lines:
-        if line.lstrip().lower().startswith("warning:") or line.rstrip().upper().endswith("COMPLETED"):
-            continue
-        if ANDROID_FAILURE_RE.search(line):
-            return "failed"
-    return "error"
+    lines = [line for line in combined.splitlines()
+             if not line.lstrip().lower().startswith("warning:") and not line.rstrip().upper().endswith("COMPLETED")]
+    diagnosis = _diagnose_failure("error", "\n".join(lines))
+    return "failed" if diagnosis in {"business_assertion", "locator_or_interaction"} else "error"
+
+
+def _capture_failure_ui_snapshot(art_dir: Path, *, serial: str, adb: str = "", wda=None) -> str:
+    """Bound the entire device read, including slow HTTP responses and XML parsing."""
+    deadline = time.monotonic() + 5.0
+    platform = "ios" if wda is not None else "android"
+    path = art_dir / "failure_ui.json"
+    snapshot = {
+        "captured_at": datetime.now(timezone.utc).isoformat(), "platform": platform,
+        "serial": serial, "engine": "legacy", "capture_status": "unavailable",
+        "node_count": 0, "truncated": False, "nodes": [],
+    }
+
+    def read_android():
+        remote = f"/sdcard/mqa_fail_{os.getpid()}_{uuid4().hex[:8]}.xml"
+        shell = [adb, "-s", serial, "shell"]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        dump = run_text([*shell, "uiautomator", "dump", remote], timeout=remaining)
+        if dump.code == 124:
+            raise TimeoutError
+        if dump.code or "ERROR:" in (dump.stdout + dump.stderr).upper():
+            return None
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            result = run_text([*shell, "cat", remote], timeout=remaining)
+            if result.code == 124:
+                raise TimeoutError
+            return result.stdout if not result.code else None
+        finally:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                run_text([*shell, "rm", "-f", remote], timeout=remaining)
+
+    captured = {}
+
+    def capture():
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            xml = wda.source(timeout=min(4.0, remaining)) if wda is not None else read_android()
+            if xml is None:
+                return
+            nodes = compact_ui_tree(xml, platform, max_nodes=181)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            captured.update(capture_status="ok" if nodes else "empty", node_count=min(len(nodes), 180),
+                            truncated=len(nodes) > 180, nodes=nodes[:180])
+        except (TimeoutError, subprocess.TimeoutExpired):
+            captured["capture_status"] = "timeout"
+        except Exception as exc:
+            if "timed out" in str(exc).lower():
+                captured["capture_status"] = "timeout"
+
+    try:
+        worker = threading.Thread(target=capture, daemon=True)
+        worker.start()
+        worker.join(max(0.0, deadline - time.monotonic()))
+        if worker.is_alive():
+            snapshot["capture_status"] = "timeout"
+        else:
+            snapshot.update(captured)
+        path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return str(path)
+    except Exception:
+        return ""
 
 
 def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path, out_dir: Path, attempt: int, *, skip_driver_reinstall: bool) -> dict:
@@ -1288,6 +1420,9 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
     if skip_driver_reinstall:
         cmd.append("--no-reinstall-driver")
     cmd.append(str(flow_path))
+    status = ""
+    diagnosis = ""
+    ui_path = ""
     try:
         run_text([adb, "-s", serial, "shell", "am", "force-stop", app_id], timeout=5.0)
         run_text([adb, "-s", serial, "shell", "monkey", "-p", app_id, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8.0)
@@ -1296,6 +1431,7 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
         combined = (res.stdout + "\n" + res.stderr).strip()
         # Classify before truncation and before adding unrelated screenshot diagnostics.
         status = "passed" if res.code == 0 else _classify_android_failure(combined)
+        diagnosis = _diagnose_failure(status, combined)
         combined = combined[-7000:]
         shot_path = art_dir / "screenshot.png"
         png_b64 = ""
@@ -1308,8 +1444,13 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
         # Release Maestro's Android UiAutomation slot so subsequent agent-device cases do not contend
         run_text([adb, "-s", serial, "shell", "am", "force-stop", "dev.mobile.maestro.test"], timeout=3.0)
         run_text([adb, "-s", serial, "shell", "am", "force-stop", "dev.mobile.maestro"], timeout=3.0)
-        _restore_android_device_state(adb, serial)
-    return {"status": status, "log": combined, "screenshot": png_b64, "screenshot_path": str(shot_path)}
+        try:
+            if status in {"failed", "error"} and diagnosis not in {"script_syntax", "transient_infra"}:
+                ui_path = _capture_failure_ui_snapshot(art_dir, serial=serial, adb=adb)
+        finally:
+            _restore_android_device_state(adb, serial)
+    return {"status": status, "log": combined, "screenshot": png_b64, "screenshot_path": str(shot_path),
+            "diagnosis": diagnosis, "failure_ui_path": ui_path}
 
 
 def _run_ios_attempt(wda: _LocalWdaClient, flow_text: str, out_dir: Path, attempt: int) -> dict:
@@ -1407,7 +1548,13 @@ def _run_ios_attempt(wda: _LocalWdaClient, flow_text: str, out_dir: Path, attemp
     except Exception as exc:
         status = "error"
         logs.append(f"iOS execution error: {exc}")
-    return {"status": status, "log": "\n".join(logs), "screenshot": png_b64, "screenshot_path": str(shot_path)}
+    log = "\n".join(logs)
+    diagnosis = _diagnose_failure(status, log)
+    ui_path = ""
+    if diagnosis and diagnosis not in {"script_syntax", "transient_infra"} and wda.session_id:
+        ui_path = _capture_failure_ui_snapshot(art_dir, serial=wda.udid, wda=wda)
+    return {"status": status, "log": log, "screenshot": png_b64, "screenshot_path": str(shot_path),
+            "diagnosis": diagnosis, "failure_ui_path": ui_path}
 
 
 @dataclass(frozen=True)
@@ -1425,7 +1572,7 @@ class _Flow:
 
 def _execute_single_case(
     device: _DeviceWorker, *, case_id: str, title: str, requirement_id: str, flow: _Flow, out_dir: Path,
-) -> tuple[dict, str, str]:
+) -> tuple[dict, str, str, str]:
     if not identifier(case_id):
         raise ValueError(f"invalid case ID: {case_id}")
     case_dir = out_dir / case_id
@@ -1438,7 +1585,9 @@ def _execute_single_case(
         try:
             if engine == "agent-device":
                 result = device.agent_attempt(flow.path, case_dir, attempt)
-                if device.args.engine != "auto" or flow.path.suffix.lower() == ".ad" or not result.get("unsupported"):
+                if (attempt != 1 or device.args.engine != "auto" or flow.path.suffix.lower() == ".ad"
+                        or not result.get("unsupported") or result.get("diagnosis") != "unknown"
+                        or result["status"] != "error"):
                     return result
                 # One capability fallback, not a reproduction. Any retry stays on legacy.
                 prefix = result["log"] + "\n[engine-fallback: agent-device -> legacy]\n"
@@ -1449,33 +1598,60 @@ def _execute_single_case(
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
             return {"status": "error", "log": f"{prefix}{engine} execution error: {exc}", "screenshot": ""}
 
-    result = run_once(1)
-    if result["status"] == "failed" and device.args.repro:
-        retry = run_once(2)
-        reproduced = retry["status"] == "failed"
-        if reproduced and not result["screenshot"]:
-            result["screenshot"] = retry["screenshot"]
-            result["screenshot_path"] = retry.get("screenshot_path", "")
-        summary = f"[Attempt 1: failed] [Attempt 2: {retry['status']}]"
-        if result["screenshot"]:
-            label = "confirmed_defect" if reproduced else "pending_confirmation"
-            result.update(defect_label=label, reproduction_status="reproduced" if reproduced else "not_reproduced",
-                          reproduction_attempts=2)
-            summary += f" classification={label}"
-        result["log"] += f"\n{summary}\n{retry['log']}"
-    if result["status"] in ("passed", "failed") and not result["screenshot"]:
-        result["log"] += f"\nNo attributable {result['status']} screenshot"
-        result["status"] = "error"
+    def checked_attempt(attempt: int) -> tuple[dict, str]:
+        outcome = run_once(attempt)
+        # Prefer the engine's full-log diagnosis over truncated logs and fallback framing.
+        diagnosis = outcome.get("diagnosis")
+        if diagnosis is None:
+            diagnosis = _diagnose_failure(outcome["status"], outcome["log"])
+        if outcome["status"] in ("passed", "failed") and not outcome["screenshot"]:
+            outcome["log"] += f"\nNo attributable {outcome['status']} screenshot"
+            outcome["status"] = "error"
+            diagnosis = "evidence_missing"
+        return outcome, diagnosis
 
+    max_error_retries = max(0, int(getattr(device.args, "error_retries", 1)))
+    attempt_no = 1
+    result, diagnosis = checked_attempt(attempt_no)
+    while (result["status"] == "error" and diagnosis == "transient_infra"
+           and attempt_no - 1 < max_error_retries):
+        action = device.recover_for_retry(engine, diagnosis)
+        previous = result["log"]
+        attempt_no += 1
+        result, diagnosis = checked_attempt(attempt_no)
+        result["log"] = (
+            f"{previous}\n[Attempt {attempt_no - 1}: error (transient_infra)] [Recovery: {action}] "
+            f"[Attempt {attempt_no} (error-retry): {result['status']}]\n{result['log']}"
+        )
+
+    if result["status"] == "failed" and diagnosis != "locator_or_interaction" and device.args.repro:
+        attempt_no += 1
+        retry, _ = checked_attempt(attempt_no)
+        reproduction = {"failed": "reproduced", "passed": "not_reproduced", "error": "inconclusive"}
+        label = "confirmed_defect" if retry["status"] == "failed" else "pending_confirmation"
+        result.update(defect_label=label, reproduction_status=reproduction[retry["status"]], reproduction_attempts=2)
+        result["log"] += (
+            f"\n[Attempt {attempt_no - 1}: failed] [Attempt {attempt_no}: {retry['status']}] "
+            f"classification={label}\n{retry['log']}"
+        )
+
+    needs_diagnosis = result["status"] != "passed" and (
+        diagnosis in {"locator_or_interaction", "script_syntax", "timeout_unknown", "unknown"}
+        or result.get("reproduction_status") == "inconclusive"
+    )
     case_record: dict = {
         "id": case_id,
         "title": title or case_id,
         "mode": "auto",
         "requirement_ids": [requirement_id],
         "status": result["status"],
-        "log": f"[engine: {engine}] [device: {device.serial}]\n" + result["log"][:16000],
+        "log": f"[engine: {engine}] [device: {device.serial}]\n" + result["log"][-16000:],
         "screenshot": result["screenshot"],
     }
+    if diagnosis:
+        case_record["diagnosis"] = diagnosis
+    if needs_diagnosis:
+        case_record["needs_diagnosis"] = True
     for key in ("defect_label", "reproduction_status", "reproduction_attempts"):
         if key in result:
             case_record[key] = result[key]
@@ -1483,7 +1659,7 @@ def _execute_single_case(
     record_path = case_dir / f"{case_id}_result.json"
     record_path.write_text(json.dumps(case_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     shot_path = result.get("screenshot_path", "") if result["screenshot"] else ""
-    return case_record, shot_path, engine
+    return case_record, shot_path, engine, result.get("failure_ui_path", "")
 
 
 def cmd_run_flow(args) -> int:
@@ -1492,7 +1668,7 @@ def cmd_run_flow(args) -> int:
     out_dir = Path(args.out).expanduser().resolve()
     device = _DeviceWorker(tools, args, args.serial)
     try:
-        case_record, shot_path, engine = _execute_single_case(
+        case_record, shot_path, engine, ui_path = _execute_single_case(
             device, case_id=args.case_id, title=args.title or args.case_id, requirement_id=args.requirement_id,
             flow=flow, out_dir=out_dir,
         )
@@ -1502,6 +1678,7 @@ def cmd_run_flow(args) -> int:
     summary = {k: v for k, v in case_record.items() if k != "screenshot"}
     summary["has_screenshot"] = bool(case_record["screenshot"])
     summary["screenshot_path"] = shot_path
+    summary["failure_ui_path"] = ui_path
     summary["skip_driver_reinstall"] = bool(device.skip_reinstall)
     summary["engine"] = engine
     print(json.dumps({"ok": True, "result": summary}, ensure_ascii=False, indent=2))
@@ -1602,6 +1779,7 @@ def cmd_run_suite(args) -> int:
 
     lock = threading.Lock()
     results_by_id: dict[str, dict] = {}
+    review_by_id: dict[str, dict] = {}
     engines_used = set()
 
     def worker(worker_serial: str, shard: list[dict]):
@@ -1609,7 +1787,7 @@ def cmd_run_suite(args) -> int:
         try:
             for item in shard:
                 try:
-                    rec, _, _ = _execute_single_case(
+                    rec, shot_path, _, ui_path = _execute_single_case(
                         device, case_id=item["id"], title=item["title"], requirement_id=item["requirement_id"],
                         flow=item["flow"], out_dir=out_dir,
                     )
@@ -1620,10 +1798,18 @@ def cmd_run_suite(args) -> int:
                         "mode": "auto",
                         "requirement_ids": [item["requirement_id"]],
                         "status": "error",
+                        "diagnosis": "unknown",
+                        "needs_diagnosis": True,
                         "log": f"suite case execution error: {exc}",
                         "screenshot": "",
                     }
+                    shot_path = ui_path = ""
                 with lock:
+                    if rec.get("needs_diagnosis"):
+                        review_by_id[rec["id"]] = {
+                            "id": rec["id"], "status": rec["status"], "diagnosis": rec["diagnosis"],
+                            "screenshot_path": shot_path, "failure_ui_path": ui_path,
+                        }
                     engines_used.update(device.engines_used)
                     results_by_id[item["id"]] = rec
                     ordered = [results_by_id[it["id"]] for it in items if it["id"] in results_by_id]
@@ -1670,6 +1856,7 @@ def cmd_run_suite(args) -> int:
         "serials": serials,
         "engines_used": sorted(engines_used),
         "summary": counts,
+        "needs_diagnosis": [review_by_id[c["id"]] for c in ordered_cases if c["id"] in review_by_id],
     }, ensure_ascii=False, indent=2))
     return 0 if counts["failed"] == 0 and counts["error"] == 0 else 1
 
@@ -1733,6 +1920,8 @@ def main() -> int:
     p_suite.add_argument("--out", default="./artifacts/suite")
     p_suite.add_argument("--no-repro", dest="repro", action="store_false", default=True)
     for command in (p_run, p_suite):
+        command.add_argument("--error-retries", type=int, choices=[0, 1, 2], default=1,
+                             help="Same-engine recovery retries for transient_infra errors only (default: 1)")
         command.add_argument("--engine", choices=ENGINES, default="auto",
                              help="auto (default): Android YAML prefers Maestro when installed (else agent-device); iOS YAML prefers agent-device with WDA fallback")
 

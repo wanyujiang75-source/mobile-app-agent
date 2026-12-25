@@ -42,9 +42,22 @@ RUN_STATUSES = DONE | {"blocked", "unknown", "canceled", "interrupted"}
 PRIORITIES = {"P0", "P1", "P2", "P3"}
 CASE_BINDINGS = ("id", "title", "mode", "requirement_ids", "status")
 REPRODUCTION_FIELDS = ("defect_label", "reproduction_status", "reproduction_attempts")
-REPRODUCTION_LABELS = {"confirmed_defect": "reproduced", "pending_confirmation": "not_reproduced"}
+REPRODUCTION_STATUSES = {"reproduced", "not_reproduced", "inconclusive"}
+REPRODUCTION_LABELS = {
+    "confirmed_defect": {"reproduced"},
+    "pending_confirmation": {"not_reproduced", "inconclusive"},
+}
+DIAGNOSIS_LABELS = {
+    "script_syntax": "脚本语法错误",
+    "transient_infra": "系统/驱动瞬态异常",
+    "timeout_unknown": "执行超时（待诊断）",
+    "business_assertion": "业务断言失败",
+    "locator_or_interaction": "交互/定位受阻（待诊断）",
+    "evidence_missing": "证据截图缺失",
+    "unknown": "未知异常（待诊断）",
+}
 OPTIONAL_CASE_UI_FIELDS = {"priority", "summary", "steps"}
-CASE_DETAILS = {"log", "log_ref", "screenshot", "screenshot_ref", "defect", *REPRODUCTION_FIELDS, *OPTIONAL_CASE_UI_FIELDS}
+CASE_DETAILS = {"diagnosis", "needs_diagnosis", "log", "log_ref", "screenshot", "screenshot_ref", "defect", *REPRODUCTION_FIELDS, *OPTIONAL_CASE_UI_FIELDS}
 BINDINGS = (
     "project_id",
     "task_id",
@@ -94,11 +107,11 @@ NOISE_LOG_LINE_RE = re.compile(
     r"^\s*(?:\[engine(?:-fallback)?:|Running on\b|>\s*Flow\b|$|/.+/\.maestro/tests/|~/\.maestro/tests/"
     r"|See logs at\b|Writing logs to\b|Warning:|Possible causes:|- Element selector|- Element may be"
     r"|- This could be a real regression|==== Debug output|Assertion '.*' failed\. Check the UI hierarchy"
-    r"|\[Attempt \d+:|---\s*(?:原始|Raw))|Tap on \(Optional\)|\bWARNED\b",
+    r"|\[Attempt \d+(?: \(error-retry\))?:|\[Recovery:|---\s*(?:原始|Raw))|Tap on \(Optional\)|\bWARNED\b",
     re.IGNORECASE,
 )
 CONNECTION_ERROR_RE = re.compile(
-    r"\bUNAVAILABLE\b|io\.grpc\.StatusRuntimeException|Command failed \((?:tcp:|host:transport:)"
+    r"(?-i:\bUNAVAILABLE\b)|io\.grpc\.StatusRuntimeException|Command failed \((?:tcp:|host:transport:)"
     r"|device '.*' not found|adb server|unable to connect",
     re.IGNORECASE,
 )
@@ -277,18 +290,28 @@ def case_result(case, manifest, path):
     if reproduction:
         label = reproduction.get("defect_label")
         attempts = reproduction.get("reproduction_attempts")
+        status = reproduction.get("reproduction_status")
         if (
             case["status"] != "failed"
             or type(attempts) is not int
             or attempts != 2
             or not choice(label, REPRODUCTION_LABELS)
-            or reproduction.get("reproduction_status") != REPRODUCTION_LABELS[label]
+            or not choice(status, REPRODUCTION_STATUSES)
+            or status not in REPRODUCTION_LABELS[label]
         ):
             raise ContractError(f"{path} has inconsistent reproduction fields")
     confirmed, defect_refs = defect_decision(case.get("defect"))
     confirmed &= case["status"] == "failed"
 
     extra = {}
+    if "diagnosis" in case:
+        if not choice(case["diagnosis"], DIAGNOSIS_LABELS):
+            raise ContractError(f"{path}.diagnosis is unsupported")
+        extra["diagnosis"] = case["diagnosis"]
+    if "needs_diagnosis" in case:
+        if type(case["needs_diagnosis"]) is not bool:
+            raise ContractError(f"{path}.needs_diagnosis must be a boolean")
+        extra["needs_diagnosis"] = case["needs_diagnosis"]
     if "priority" in case:
         if not choice(case["priority"], PRIORITIES):
             raise ContractError(f"{path}.priority must be P0..P3")
@@ -654,11 +677,20 @@ def _derive_case_summary(case):
 
 
 def _build_auto_verdict_notes(report):
-    if report.get("summary_notes"):
-        return report["summary_notes"]
     metrics = report["metrics"]
     cases = report["cases"]
     notes = []
+    review = [c["id"] for c in cases if c.get("needs_diagnosis")]
+    if review:
+        ids = "、".join(review[:8])
+        suffix = " 等" if len(review) > 8 else ""
+        notes.append({
+            "level": "warn",
+            "title": f"{len(review)} 条用例待诊断",
+            "body": f"请核对 {ids}{suffix} 的现场截图、日志和可用的 UI 树，再判断失败原因。",
+        })
+    if report.get("summary_notes"):
+        return notes + report["summary_notes"]
 
     failed_cases = [c for c in cases if c["status"] == "failed"]
     error_cases = [c for c in cases if c["status"] == "error"]
@@ -756,6 +788,8 @@ def _header_verdict(report):
         return "发现缺陷", "badge-bad"
     if failed_count > 0:
         return "存在未通过项（待复核）", "badge-bad"
+    if any(c.get("needs_diagnosis") for c in cases):
+        return "待诊断 · 暂缓全量验收", "badge-warn"
     if (
         error_count > 0
         or flaky_or_blocked > 0
@@ -778,6 +812,10 @@ def _infer_issue_judgment(case=None, *, category="", description=""):
     if case is not None:
         if case.get("defect_confirmed") or case.get("defect_label") == "confirmed_defect":
             return "product_defect"
+        if case.get("diagnosis") in {"script_syntax", "transient_infra", "evidence_missing"}:
+            return "system_error"
+        if case.get("diagnosis") or case.get("needs_diagnosis"):
+            return "needs_review"
         text = f"{case.get('summary') or ''}\n{case.get('log') or ''}"
         if case["status"] == "error" and (
             SYSTEM_ERROR_HINT_RE.search(text) or CONNECTION_ERROR_RE.search(text)
@@ -833,9 +871,12 @@ def _auto_executive_rows(cases, key):
         }
         if defects:
             confirmed = case.get("defect_confirmed") or case.get("defect_label") == "confirmed_defect"
+            category = "功能断言失败" if confirmed else "待确认缺陷"
+            if not confirmed and case.get("needs_diagnosis"):
+                category = "待诊断交互失败"
             row.update(
                 severity=case.get("priority") or "P1",
-                category="功能断言失败" if confirmed else "待确认缺陷",
+                category=category,
                 confirmed=bool(confirmed),
             )
         else:
@@ -953,7 +994,12 @@ def render_case(case, *, compress_images=True, issue_judgment=None):
     if defect_label == "confirmed_defect":
         badges.append('<span class="tag failed">真实缺陷 · 二次复现</span>')
     elif defect_label == "pending_confirmation":
-        badges.append('<span class="tag blocked">待确认 · 二次未复现</span>')
+        outcome = "复现受阻" if case.get("reproduction_status") == "inconclusive" else "二次未复现"
+        badges.append(f'<span class="tag blocked">待确认 · {outcome}</span>')
+    if case.get("needs_diagnosis"):
+        badges.append('<span class="tag blocked">待诊断 · 需分析现场</span>')
+    if case.get("diagnosis"):
+        badges.append(f'<span class="tag blocked">{DIAGNOSIS_LABELS[case["diagnosis"]]}</span>')
     if case.get("defect_confirmed"):
         badges.append('<span class="tag failed">测试者已确认</span>')
     if status in {"error", "blocked"} and issue_judgment in ISSUE_JUDGMENT_META:
