@@ -76,6 +76,232 @@ def base_manifest() -> dict:
 
 
 class BuildReportTests(unittest.TestCase):
+    def test_summary_ignores_optional_warnings_and_boilerplate_but_preserves_log(self):
+        manifest = base_manifest()
+        case = manifest["cases"][1]
+        case["log"] = "\n".join([
+            "Warning: Element not found: Text matching regex: 稍后",
+            'Tap on (Optional) "稍后"... WARNED', "WARNED Element not found",
+            "Possible causes:", "- Element selector not found", "- Element may be not visible",
+            "- This could be a real regression", "==== Debug output",
+            "Assertion 'Later' failed. Check the UI hierarchy",
+            "[Attempt 1: failed] [Attempt 2: failed]", "--- 原始日志", "--- Raw error",
+            'Assert that "首页" is not visible... COMPLETED',
+            'Assert that "确认" is visible... FAILED', "Command failed (tcp:123): closed",
+        ])
+        report = mod.build_report(manifest)
+        summary = mod._derive_case_summary(report["cases"][1])
+        self.assertIn("页面未出现预期内容「确认」", summary)
+        self.assertNotIn("稍后", summary)
+        html = mod.render_html(report)
+        self.assertIn('Warning: Element not found: Text matching regex: 稍后', html)
+        self.assertIn('Assert that &quot;确认&quot; is visible... FAILED', html)
+        self.assertNotIn("稍后", html.split("<h2>逐项结果</h2>")[0])
+        case["log"] = "真实现场\nWarning: Element not found: 稍后\nTap on (Optional) WARNED"
+        self.assertIn("真实现场", mod._derive_case_summary(case))
+        case["log"] = "Warning: Element not found: 稍后\nWARNED"
+        self.assertNotIn("稍后", mod._derive_case_summary(case))
+
+    def test_explicit_summary_then_qa_review_takes_priority(self):
+        case = base_manifest()["cases"][1]
+        case["log"] = "Parsing Failed\n  [QA 复核：确认键被遮挡]  \nWarning: Element not found"
+        self.assertEqual(mod._derive_case_summary(case), "QA 复核：确认键被遮挡")
+        case["summary"] = "已人工核对"
+        self.assertEqual(mod._derive_case_summary(case), "已人工核对")
+        del case["summary"]
+        case["log"] = "[QA Audit: checked] more detail"
+        self.assertEqual(mod._derive_case_summary(case), case["log"])
+        case["log"] = "[QA Audit: " + "a" * 250 + "]"
+        self.assertEqual(len(mod._derive_case_summary(case)), 220)
+
+    def test_humanize_tool_errors(self):
+        for line, expected in (
+            ('Assertion is false: "首页" is visible', "页面未出现预期内容「首页」"),
+            ('Assert that "首页" is visible... FAILED', "页面未出现预期内容「首页」"),
+            ('Assertion is false: "弹窗" is not visible', "页面仍残留不应出现的内容「弹窗」"),
+            ('Assert that "弹窗" is not visible... FAILED', "页面仍残留不应出现的内容「弹窗」"),
+            ('Tap on "确定"... FAILED', "未找到可点击控件「确定」"),
+            ("command timed out after 12.5s", "执行超时（12.5s），设备响应过慢或流程阻塞"),
+            ("Parsing Failed", "自动化脚本语法解析失败（非 App 产品缺陷）"),
+            ("io.grpc.StatusRuntimeException: UNAVAILABLE", "真机 USB/ADB 或测试驱动连接中断"),
+            ("Command failed (tcp:123): closed", "真机 USB/ADB 或测试驱动连接中断"),
+            ("error: device 'D1' not found", "真机 USB/ADB 或测试驱动连接中断"),
+            ("No attributable failed screenshot", "未采集到有效真机截图证据"),
+            ("FAIL tapOn target missing: {'text': '返回'}", "未找到可点击控件「返回」"),
+            ("FAIL assertVisible {'id': 'home'}", "页面未出现预期内容「home」"),
+            ("FAIL assertNotVisible {'text': '弹窗'}", "页面仍残留不应出现的内容「弹窗」"),
+            ("iOS execution error: WDA request POST /session failed: closed", "iOS 测试驱动请求失败，请检查 WDA 连接"),
+            ("   Other error   ", "Other error"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(mod._humanize_error_line(line), expected)
+        self.assertEqual(len(mod._humanize_error_line("x" * 200)), 180)
+
+    def test_explicit_tables_are_escaped_and_do_not_recalculate_metrics(self):
+        manifest = base_manifest()
+        baseline = mod.build_report(manifest)
+        manifest["defects"] = [{
+            "id": "DEF-11", "severity": "P0", "category": "功能阻断",
+            "description": "点击 `<img src=x onerror=alert(1)>` 后 <script>bad()</script>",
+            "case_ids": ["TC-002", "TC-003"], "case_scope": "全部同步用例",
+            "evidence": [{"label": "现场.png", "case_id": "TC-002"}, "<svg/onload=bad()>"],
+            "status": "pending",
+        }]
+        manifest["execution_issues"] = [{
+            "id": "ERR-09", "category": "脚本定位", "description": "未找到 `登录`",
+            "case_ids": ["TC-003", '"><script>bad()</script>'],
+            "suggestion": "检查 token=secret-value <b>定位</b>",
+            "evidence": [{"label": "日志", "case_id": "TC-003"}, {"label": "未关联"}],
+        }]
+        report = mod.build_report(manifest)
+        self.assertEqual(report["metrics"], baseline["metrics"])
+        self.assertEqual(report["cases"], baseline["cases"])
+        self.assertNotIn("secret-value", json.dumps(report))
+        html = mod.render_html(report)
+        headings = ["验收判断", "缺陷跟踪总表", "执行异常与边界汇总表", "逐项结果"]
+        positions = [html.index(f"<h2>{heading}</h2>") for heading in headings]
+        self.assertEqual(positions, sorted(positions))
+        tables = html[positions[1]:positions[-1]]
+        for value in ("DEF-11", "ERR-09", "P0", "功能阻断", "待确认", "全部同步用例",
+                      "脚本定位", "现场.png", "日志", "未关联", "[redacted]"):
+            self.assertIn(value, tables)
+        self.assertNotIn("DEF-01", tables)
+        self.assertNotIn("secret-value", tables)
+        self.assertNotIn("<script>bad()", html)
+        self.assertNotIn("<svg", html)
+        self.assertNotIn("<b>定位", html)
+        self.assertNotIn("<img src=x", html)
+        self.assertIn('<code class="inline-code">&lt;img src=x onerror=alert(1)&gt;</code>', tables)
+        self.assertIn('<code class="inline-code">登录</code>', tables)
+        for cid in ("TC-002", "TC-003"):
+            self.assertIn(f'id="case-{cid}"', html)
+            self.assertIn(f'href="#case-{cid}"', tables)
+        self.assertNotIn('href="#case-&quot;', tables)
+        self.assertIn('class="case"', html)
+
+    def test_auto_tables_and_explicit_empty_lists(self):
+        manifest = base_manifest()
+        manifest["cases"][1].update(log='Tap on "登录"... FAILED', priority="P2")
+        manifest["cases"][2].update(status="blocked", summary="账号未授权")
+        manifest["cases"].append({
+            **manifest["cases"][0], "id": "TC-004", "status": "error", "screenshot": "",
+            "log": "command timed out after 15s",
+        })
+        report = mod.build_report(manifest)
+        self.assertNotIn("defects", report)
+        self.assertNotIn("execution_issues", report)
+        tables = mod.render_html(report).split("<h2>逐项结果</h2>")[0]
+        for value in ("DEF-01", "P2", "功能断言失败", "未找到可点击控件「登录」",
+                      "TC-002_failure.png", "ERR-01", "ERR-02", "账号未授权",
+                      "执行超时（15s）", "TC-004.log"):
+            self.assertIn(value, tables)
+        self.assertNotIn("DEF-02", tables)
+        manifest.update(defects=[], execution_issues=[])
+        report = mod.build_report(manifest)
+        self.assertEqual(report["defects"], [])
+        self.assertEqual(report["execution_issues"], [])
+        tables = mod.render_html(report).split("<h2>逐项结果</h2>")[0]
+        self.assertIn("本轮实测未发现确认产品缺陷（0 条）。", tables)
+        self.assertNotIn("DEF-01", tables)
+        self.assertIn("执行异常与边界汇总表", tables)
+        self.assertNotIn("ERR-01", tables)
+
+    def test_execution_issue_judgment_distinguishes_system_error_review_and_defect(self):
+        manifest = base_manifest()
+        manifest["cases"][2].update(status="blocked", summary="账号前置未就绪")
+        manifest["cases"].append({
+            **manifest["cases"][0], "id": "TC-004", "status": "error", "screenshot": "",
+            "log": "command timed out after 15s",
+        })
+        manifest["cases"].append({
+            **manifest["cases"][0], "id": "TC-005", "status": "error", "screenshot": "",
+            "log": "App crashed with SIGABRT",
+        })
+        manifest["execution_issues"] = [
+            {
+                "id": "ERR-01",
+                "judgment": "system_error",
+                "category": "驱动超时",
+                "case_ids": ["TC-004"],
+                "description": "ColorOS 冷启 15s 超时（非产品缺陷）",
+            },
+            {
+                "id": "ERR-02",
+                "judgment": "needs_review",
+                "category": "前置状态未归零",
+                "case_ids": ["TC-003"],
+                "description": "受前序用例残留影响，需人工补验",
+            },
+            {
+                "id": "ERR-03",
+                "judgment": "product_defect",
+                "category": "闪退崩溃",
+                "case_ids": ["TC-005"],
+                "description": "复核确认 App 触发 SIGABRT 闪退，已同步登记缺陷表",
+            },
+        ]
+        report = mod.build_report(manifest)
+        self.assertEqual([r["judgment"] for r in report["execution_issues"]],
+                         ["system_error", "needs_review", "product_defect"])
+        html = mod.render_html(report, compress_images=False)
+        tables, cards = html.split("<h2>逐项结果</h2>", 1)
+        self.assertIn('<th scope="col">性质判定</th>', tables)
+        self.assertIn("性质判定汇总：", tables)
+        for label in ("系统执行异常（非产品缺陷）", "执行异常 · 待人工确认", "判定为真实缺陷"):
+            self.assertIn(label, tables)
+            self.assertIn(label, cards)
+        self.assertIn('class="tag judgment-system">系统执行异常（非产品缺陷）</span>', cards)
+        self.assertIn('class="tag judgment-review">执行异常 · 待人工确认</span>', cards)
+        self.assertIn('class="tag judgment-defect">判定为真实缺陷</span>', cards)
+
+    def test_pending_defect_defaults_to_p1_and_links_to_log(self):
+        manifest = base_manifest()
+        case = manifest["cases"][1]
+        case.update(defect_label="pending_confirmation", reproduction_status="not_reproduced",
+                    screenshot="", summary="点击后未跳转")
+        tables = mod.render_html(mod.build_report(manifest)).split("<h2>逐项结果</h2>")[0]
+        self.assertIn("待确认缺陷", tables)
+        self.assertIn("点击后未跳转", tables)
+        self.assertIn('class="tag severity-P1">P1', tables)
+        self.assertIn('href="#case-TC-002">TC-002.log</a>', tables)
+        self.assertNotIn("执行异常与边界汇总表", tables)
+
+    def test_empty_defects_without_manifest_override(self):
+        manifest = base_manifest()
+        manifest["cases"] = [manifest["cases"][0]]
+        html = mod.render_html(mod.build_report(manifest))
+        self.assertIn("缺陷跟踪总表", html)
+        self.assertIn("本轮实测未发现确认产品缺陷（0 条）。", html)
+        self.assertNotIn("执行异常与边界汇总表", html)
+
+    def test_executive_fields_reject_invalid_rows_and_nested_evidence(self):
+        for key in ("defects", "execution_issues"):
+            row = {"id": "A", "category": "类型", "description": "现象"}
+            if key == "defects":
+                row["severity"] = "P1"
+            invalid = [
+                None, {}, [row] * 101, [None], [{}],
+                *[[{**row, field: value}] for field, value in (
+                    ("unknown", True), ("id", "x" * 65), ("id", " "), ("category", "x" * 121),
+                    ("description", "x" * 2401), ("case_ids", ["a"] * 51),
+                    ("case_ids", ["x" * 65]), ("case_ids", [1]), ("evidence", ["a"] * 21),
+                    ("evidence", ["x" * 241]), ("evidence", [{"case_id": "A"}]),
+                    ("evidence", [{"label": "A", "other": 1}]), ("evidence", [{"label": 1}]),
+                    ("evidence", [{"label": "A", "case_id": "x" * 65}]),
+                )],
+            ]
+            if key == "defects":
+                invalid.extend([[{**row, field: value}] for field, value in (
+                    ("severity", "P4"), ("confirmed", 1), ("status", "closed"), ("case_scope", "x" * 241),
+                )])
+            else:
+                invalid.extend([[{**row, field: value}] for field, value in (
+                    ("suggestion", "x" * 601), ("judgment", "invalid_kind"), ("judgment", 1),
+                )])
+            for value in invalid:
+                with self.subTest(key=key, value=str(value)[:80]), self.assertRaises(mod.ContractError):
+                    mod.build_report({**base_manifest(), key: value})
+
     def test_polished_html_sections_filters_lightbox_and_xss_escape(self) -> None:
         report = mod.build_report(base_manifest())
         html = mod.render_html(report, compress_images=False)
@@ -99,7 +325,11 @@ class BuildReportTests(unittest.TestCase):
             manifest_path = tmp_dir / "manifest.json"
             cases_path = tmp_dir / "cases.json"
             out_dir = tmp_dir / "out"
-            manifest_path.write_text(json.dumps(base_manifest()), encoding="utf-8")
+            manifest = base_manifest()
+            manifest["execution_issues"] = [
+                {"id": "ERR-03", "category": "输入法", "description": "无法输入中文"}
+            ]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             cases_path.write_text(
                 json.dumps(
                     [
@@ -146,6 +376,9 @@ class BuildReportTests(unittest.TestCase):
             rep_json = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(rep_json["metrics"]["verified_passed"], 1)
             self.assertEqual(rep_json["metrics"]["confirmed_defects"], 1)
+            self.assertEqual(rep_json["execution_issues"], manifest["execution_issues"])
+            self.assertNotIn("defects", rep_json)
+            self.assertIn("ERR-03", html)
             # --cases must NOT mutate report.json!
             self.assertNotIn("priority", rep_json["cases"][0])
             self.assertNotIn("steps", rep_json["cases"][0])

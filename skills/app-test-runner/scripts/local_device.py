@@ -84,6 +84,20 @@ ASSERTION_RE = re.compile(
     r"|wait[ _-]deadline[ _-]exceeded|wait timed out|maestro[ _-]test[ _-]failure|(?:not )?visible condition did not match",
     re.I,
 )
+ANDROID_WARNING_RE = re.compile(
+    r"^\s*Warning:\s*Element not found|Tap on \(Optional\).*\bWARNED\b|^\s*WARNED\b", re.I
+)
+ANDROID_ERROR_RE = re.compile(
+    r"Parsing Failed|command timed out|TimeoutExpired|io\.grpc\.StatusRuntimeException|\bUNAVAILABLE\b"
+    r"|Command failed \((?:tcp:|host:transport:)|device '.*' not found|adb server|unable to connect|No space left",
+    re.I,
+)
+ANDROID_FAILURE_RE = re.compile(
+    r"Assertion is false|Assertion '.*' failed|Assert that .* FAILED\b"
+    r"|Tap on (?!\s*\(Optional\)).* FAILED\b|(?:Scroll|Input text).* FAILED\b"
+    r"|Element not found|is not visible|is visible\.\.\. FAILED",
+    re.I,
+)
 FLOW_SUFFIXES = {".ad", ".yaml", ".yml"}
 ENGINES = ("auto", "agent-device", "legacy")
 FOREGROUND_RE = re.compile(
@@ -1250,6 +1264,19 @@ class _DeviceWorker:
         return _run_ios_attempt(self.shared_wda, text, case_dir, attempt)
 
 
+def _classify_android_failure(combined: str) -> str:
+    """Only reproduce concrete Maestro failures, never a broken script or connection."""
+    lines = [line for line in combined.splitlines() if not ANDROID_WARNING_RE.search(line)]
+    if any(ANDROID_ERROR_RE.search(line) for line in lines):
+        return "error"
+    for line in lines:
+        if line.lstrip().lower().startswith("warning:") or line.rstrip().upper().endswith("COMPLETED"):
+            continue
+        if ANDROID_FAILURE_RE.search(line):
+            return "failed"
+    return "error"
+
+
 def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path, out_dir: Path, attempt: int, *, skip_driver_reinstall: bool) -> dict:
     adb = tools["adb"]
     maestro = tools["maestro"]
@@ -1266,7 +1293,10 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
         run_text([adb, "-s", serial, "shell", "monkey", "-p", app_id, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8.0)
         time.sleep(1.2)
         res = run_text(cmd, timeout=180.0)
-        combined = (res.stdout + "\n" + res.stderr).strip()[-7000:]
+        combined = (res.stdout + "\n" + res.stderr).strip()
+        # Classify before truncation and before adding unrelated screenshot diagnostics.
+        status = "passed" if res.code == 0 else _classify_android_failure(combined)
+        combined = combined[-7000:]
         shot_path = art_dir / "screenshot.png"
         png_b64 = ""
         try:
@@ -1279,10 +1309,7 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
         run_text([adb, "-s", serial, "shell", "am", "force-stop", "dev.mobile.maestro.test"], timeout=3.0)
         run_text([adb, "-s", serial, "shell", "am", "force-stop", "dev.mobile.maestro"], timeout=3.0)
         _restore_android_device_state(adb, serial)
-    if res.code == 0:
-        return {"status": "passed", "log": combined, "screenshot": png_b64, "screenshot_path": str(shot_path)}
-    is_assert = any(k in combined.lower() for k in ("assertion", "not visible", "element not found", "failed"))
-    return {"status": "failed" if is_assert else "error", "log": combined, "screenshot": png_b64, "screenshot_path": str(shot_path)}
+    return {"status": status, "log": combined, "screenshot": png_b64, "screenshot_path": str(shot_path)}
 
 
 def _run_ios_attempt(wda: _LocalWdaClient, flow_text: str, out_dir: Path, attempt: int) -> dict:

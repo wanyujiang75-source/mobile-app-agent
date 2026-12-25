@@ -134,6 +134,42 @@ class DiscoveryAndRoutingTests(unittest.TestCase):
         self.assertNotRegex("- assertVisible: clearstate", device.CLEAR_STATE_RE)
 
 
+class AndroidFailureTests(unittest.TestCase):
+    def test_infrastructure_takes_priority_over_assertions(self):
+        for error in (
+            "Parsing Failed", "command timed out after 180.0s", "TimeoutExpired",
+            "io.grpc.StatusRuntimeException", "UNAVAILABLE: connection closed",
+            "Command failed (tcp:7001): closed", "Command failed (host:transport:D1): closed",
+            "error: device 'D1' not found", "adb server is out of date",
+            "unable to connect", "No space left on device",
+        ):
+            with self.subTest(error=error):
+                log = f'Assert that "Home" is visible... FAILED\n{error}'
+                self.assertEqual(device._classify_android_failure(log), "error")
+
+    def test_optional_warnings_and_generic_failures_are_not_assertions(self):
+        for log in (
+            "  Warning: Element not found: Text matching regex: 稍后",
+            'Tap on (Optional) "稍后"... WARNED', "  WARNED Element not found",
+            'Tap on (Optional) "稍后"... FAILED', "Warning: Element not found: is not visible",
+            'Assert that "Home" is not visible... COMPLETED', "Command failed", "Failed", "",
+        ):
+            with self.subTest(log=log):
+                self.assertEqual(device._classify_android_failure(log), "error")
+
+    def test_genuine_failures_survive_optional_warning_filter(self):
+        for failure_line in (
+            'Assertion is false: "Home" is visible', "Assertion 'Home' failed",
+            'Assert that "Home" is not visible... FAILED', 'Tap on "确认"... FAILED',
+            "Scroll until visible... FAILED", "Input text 123... FAILED",
+            "Element not found: Text matching regex: 确认", "Home is not visible",
+            "Home is visible... FAILED",
+        ):
+            with self.subTest(line=failure_line):
+                log = f"Warning: Element not found: 稍后\n{failure_line}"
+                self.assertEqual(device._classify_android_failure(log), "failed")
+
+
 class ExecutionTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=HERE)))
@@ -359,6 +395,26 @@ class ExecutionTests(unittest.TestCase):
         result = self.execute("run-flow", "--flow", self.flow("A.ad"), expected=1)["result"]
         self.assertEqual(result["defect_label"], "pending_confirmation")
         self.assertEqual(result["reproduction_attempts"], 2)
+
+    def test_android_maestro_error_does_not_trigger_reproduction(self):
+        log = "Warning: Element not found: 稍后\nParsing Failed"
+        self.run.side_effect = lambda args, timeout=15: (
+            device.CmdOut(1, log, "") if args[0] == "maestro" else OK
+        )
+        result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android", expected=1)["result"]
+        self.assertEqual(len(self.commands("maestro")), 1)
+        self.assertEqual(result["status"], "error")
+        self.assertNotIn("defect_label", result)
+        self.assertIn(log, result["log"])
+
+    def test_android_uses_full_maestro_output_before_log_truncation(self):
+        log = "Parsing Failed\n" + "x" * 7000 + '\nAssert that "Home" is visible... FAILED'
+        self.run.side_effect = lambda args, timeout=15: (
+            device.CmdOut(1, log, "") if args[0] == "maestro" else OK
+        )
+        result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android", expected=1)["result"]
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(len(self.commands("maestro")), 1)
 
     def test_legacy_reproduction_does_not_repeat_failed_capability_probe(self):
         self.replays = [failure("UNSUPPORTED_OPERATION", "unsupported Maestro field")]

@@ -51,4 +51,5 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
      ```bash
      python3 "$SKILL_ROOT/../app-test-report/scripts/build_report.py" ./artifacts/suite-01/manifest.json --cases ./cases.json --output-dir ./qa-report
      ```
+   - HTML 在验收判断后按 `failed` 生成「缺陷跟踪总表」，按 `error` / `blocked` 生成「执行异常与边界汇总表」（含「性质判定」列，明确区分系统执行异常、待人工确认与真实缺陷）。复核后可用 `manifest.defects`、`manifest.execution_issues`（支持 `judgment`: `system_error` / `needs_review` / `product_defect`）分别替换自动汇总（`[]` 表示不列明细），用 `case.summary` 覆盖日志摘要。字段见 `$app-test-report`，不得据此改写执行状态或统计。
    - 汇报覆盖率、严格通过率、真实缺陷与待确认缺陷、未测/手工边界，以及 `report.html`、`report.json` 与截图路径。

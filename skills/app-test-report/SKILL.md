@@ -17,6 +17,13 @@ description: Local deterministic mobile QA report generator for Codex. Use when 
    - **执行覆盖率**：有终态的 `auto` 用例数 / 全部 `auto` 用例数；
    - `confirmed_defects` 统计自动归类为真实缺陷或人工确认的缺陷数，`pending_defects` 统计待确认缺陷数。
 
+## 验收判断后的两张汇总表
+
+- **缺陷跟踪总表**始终显示。可选 `manifest.defects` 每条须有 `id`、`severity`（P0–P3）、`category`、`description`，可加 `case_scope`、`status`（`confirmed` / `pending`）或 `confirmed`（布尔值，默认 true）。省略时按 `failed` 用例生成，未确认的标为待确认；空表显示零缺陷提示。
+- **执行异常与边界汇总表**在有异常明细或 `error` / `blocked` 用例时显示。可选 `manifest.execution_issues` 每条须有 `id`、`category`、`description`，可加 `judgment`（`system_error` 系统执行异常非产品缺陷 / `needs_review` 执行异常待人工确认 / `product_defect` 判定为真实缺陷）与 `suggestion`。省略 `judgment` 时按工具日志与上下文自动推断，并在表格上方汇总三类计数、同时在对应异常用例卡片打标；若判定为 `product_defect`，应同步在 `manifest.defects` 中登记跟踪。
+- 两表各最多 100 条，每条可附 `case_ids`（最多 50 个）和 `evidence`（最多 20 个文件名或 `{"label":"现场.png","case_id":"TC-001"}`）。点击用例编号展开详情，点击关联证据放大截图；无截图时跳至用例。描述支持反引号标记行内代码。
+- 显式列表（含 `[]`）优先，脱敏后写入 `report.json`；自动汇总仅用于 HTML，不改变统计。可选 `case.summary`（最多 600 字）优先于日志中的 QA 复核及自动提炼的中文摘要。原始日志保留在折叠详情中并脱敏。
+
 ## 生成命令
 
 ```bash
