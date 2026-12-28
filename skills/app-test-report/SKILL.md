@@ -27,7 +27,11 @@ description: Local deterministic mobile QA report generator for Codex. Use when 
 ## 生成命令
 
 ```bash
+# 单机套件报告（manifest.json）
 python3 <本技能目录>/scripts/build_report.py manifest.json --cases cases.json --output-dir ./qa-report
+
+# 跨端双机交易报告（run-scenario 产出的 scenario-manifest.json，自动识别 scenario-report-v1）
+python3 <本技能目录>/scripts/build_report.py ./artifacts/scenario-01/scenario-manifest.json --output-dir ./qa-report
 ```
 
 - `--cases cases.json`（可选，推荐）：自动为 HTML 报告补齐每条用例的 `P0–P3` 优先级标签、P0 筛选按钮与「确认版步骤与预期」双列对照表。

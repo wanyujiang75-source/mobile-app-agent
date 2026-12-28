@@ -232,6 +232,7 @@ def parse_devicectl_devices(doc: dict) -> list[dict]:
             "identifier": str(item.get("identifier") or udid).strip(),
             "state": "connected" if connected else (tunnel_state or "unavailable"),
             "kind": "physical",
+            "device_kind": "ios-physical",
             "platform": "ios",
             "wireless": transport != "wired",
             "transport": transport or "unknown",
@@ -306,6 +307,164 @@ def list_ios_devices(run_cmd, xcrun_bin: str | None) -> list[dict]:
             os.unlink(tmp_path)
         except OSError:
             pass
+
+
+def _parse_sim_runtime_version(runtime_key: str) -> str:
+    match = re.search(r"SimRuntime\.iOS-([0-9]+(?:-[0-9]+)*)", runtime_key)
+    if not match:
+        return ""
+    return match.group(1).replace("-", ".")
+
+
+def parse_simctl_devices(doc: dict) -> list[dict]:
+    """Parse `xcrun simctl list devices booted -j` into normalized iOS simulator entries."""
+    devices: list[dict] = []
+    raw_map = doc.get("devices", {})
+    if not isinstance(raw_map, dict):
+        return devices
+    for runtime_key, items in raw_map.items():
+        if not isinstance(items, list):
+            continue
+        if "iOS" not in str(runtime_key):
+            continue
+        os_version = _parse_sim_runtime_version(str(runtime_key))
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("state") or "") != "Booted":
+                continue
+            if item.get("isAvailable") is False:
+                continue
+            udid = str(item.get("udid") or "").strip()
+            if not udid or not IOS_UDID.fullmatch(udid):
+                continue
+            name = str(item.get("name") or udid).strip()
+            label = f"{name} (Simulator, iOS {os_version})" if os_version else f"{name} (Simulator)"
+            devices.append({
+                "serial": udid,
+                "identifier": udid,
+                "state": "connected",
+                "kind": "simulator",
+                "device_kind": "ios-simulator",
+                "platform": "ios",
+                "wireless": False,
+                "transport": "simulator",
+                "tunnel_state": "booted",
+                "pairing_state": "simulator",
+                "developer_mode": "simulator",
+                "ddi_available": True,
+                "model": name,
+                "os_version": os_version,
+                "label": label,
+                "device_name": name,
+                "transport_id": udid,
+            })
+    devices.sort(key=lambda d: (d["label"], d["serial"]))
+    return devices
+
+
+def list_ios_simulators(run_cmd, xcrun_bin: str | None) -> list[dict]:
+    if not xcrun_bin:
+        return []
+    try:
+        res = run_cmd([xcrun_bin, "simctl", "list", "devices", "booted", "-j"], timeout=8.0)
+        if res.code != 0 or not res.stdout.strip():
+            return []
+        doc = json.loads(res.stdout)
+        return parse_simctl_devices(doc)
+    except (OSError, ValueError):
+        return []
+
+
+def list_all_ios_devices(run_cmd, xcrun_bin: str | None) -> list[dict]:
+    """Discover both physical iOS devices (devicectl) and booted iOS simulators (simctl)."""
+    physical = list_ios_devices(run_cmd, xcrun_bin)
+    simulators = list_ios_simulators(run_cmd, xcrun_bin)
+    seen = {d["serial"] for d in physical}
+    merged = list(physical)
+    for sim in simulators:
+        if sim["serial"] not in seen:
+            seen.add(sim["serial"])
+            merged.append(sim)
+    return merged
+
+
+def parse_simctl_apps(doc: dict) -> list[dict[str, str]]:
+    """Parse JSON-converted output of `xcrun simctl listapps <UDID>`."""
+    if not isinstance(doc, dict):
+        return []
+    apps: list[dict[str, str]] = []
+    for bid, info in doc.items():
+        if not isinstance(bid, str) or not IOS_BUNDLE_ID.fullmatch(bid):
+            continue
+        if bid.startswith("com.apple.") or bid.endswith(".xctrunner"):
+            continue
+        if not isinstance(info, dict):
+            continue
+        name = str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or bid).strip()
+        bundle_ver = str(info.get("CFBundleVersion") or "").strip()
+        short_ver = str(info.get("CFBundleShortVersionString") or "").strip()
+        build = bundle_ver if (bundle_ver and IOS_BUILD.fullmatch(bundle_ver)) else (
+            short_ver if (short_ver and IOS_BUILD.fullmatch(short_ver)) else "1"
+        )
+        apps.append({
+            "app_id": bid,
+            "app_build": build,
+            "version": short_ver or build,
+            "name": name,
+        })
+    apps.sort(key=lambda a: (a["name"].lower(), a["app_id"]))
+    return apps
+
+
+def list_ios_simulator_apps(run_cmd, xcrun_bin: str | None, udid: str) -> list[dict[str, str]]:
+    if not xcrun_bin or not IOS_UDID.fullmatch(udid):
+        return []
+    plutil = shutil.which("plutil") or "/usr/bin/plutil"
+    fd, tmp_path = tempfile.mkstemp(prefix="mqa-sim-apps-", suffix=".plist")
+    os.close(fd)
+    try:
+        res = run_cmd([xcrun_bin, "simctl", "listapps", udid], timeout=10.0)
+        if res.code != 0 or not res.stdout.strip():
+            return []
+        Path(tmp_path).write_text(res.stdout, encoding="utf-8")
+        if os.path.isfile(plutil):
+            conv = run_cmd([plutil, "-convert", "json", "-o", "-", tmp_path], timeout=5.0)
+            if conv.code == 0 and conv.stdout.strip():
+                return parse_simctl_apps(json.loads(conv.stdout))
+        return []
+    except (OSError, ValueError):
+        return []
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def check_ios_app_installed(
+    run_cmd,
+    xcrun_bin: str | None,
+    udid: str,
+    app_id: str,
+    *,
+    kind: str = "physical",
+) -> dict[str, str] | None:
+    """Exact un-truncated lookup for a specific bundle ID on physical iOS or Simulator."""
+    if not xcrun_bin or not IOS_UDID.fullmatch(udid) or not IOS_BUNDLE_ID.fullmatch(app_id):
+        return None
+    if kind == "simulator":
+        res = run_cmd([xcrun_bin, "simctl", "get_app_container", udid, app_id, "app"], timeout=6.0)
+        if res.code != 0 or not res.stdout.strip():
+            return None
+        apps = list_ios_simulator_apps(run_cmd, xcrun_bin, udid)
+        found = next((a for a in apps if a["app_id"] == app_id), None)
+        if found:
+            return {**found, "build_verified": True}
+        return {"app_id": app_id, "app_build": "", "version": "", "name": app_id, "build_verified": False}
+    apps, _ = list_ios_apps(run_cmd, xcrun_bin, udid)
+    found = next((a for a in apps if a["app_id"] == app_id), None)
+    return ({**found, "build_verified": True} if found else None)
 
 
 def list_ios_apps(run_cmd, xcrun_bin: str | None, udid: str) -> tuple[list[dict[str, str]], list[str]]:

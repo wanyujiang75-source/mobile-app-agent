@@ -3,7 +3,7 @@ set -euo pipefail
 
 # One-click local installer for Mobile App Agent (Codex + Antigravity + Claude Code)
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-VERSION="1.2.1"
+VERSION="1.2.2"
 
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 SKILLS_DIR="$CODEX_HOME/skills"
@@ -30,6 +30,7 @@ sync_skills_to_dir() {
     rm -rf "$target_dir/$skill"
     cp -R "$SCRIPT_DIR/skills/$skill" "$target_dir/$skill"
     find "$target_dir/$skill" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+    find "$target_dir/$skill" -name '*.local.json' -delete 2>/dev/null || true
   done
   chmod +x \
     "$target_dir/app-test-design/scripts/validate_cases.py" \
@@ -44,6 +45,42 @@ if ! command -v python3 >/dev/null 2>&1; then
   echo "错误：未找到 python3，请先安装 Python 3.11+ 后重试。" >&2
   exit 1
 fi
+python3 - <<'PY'
+import sys
+if sys.version_info < (3, 11):
+    raise SystemExit(f"错误：需要 Python 3.11+，当前为 {sys.version.split()[0]}")
+PY
+
+# All destructive preflight checks MUST run BEFORE modifying $SKILLS_DIR, $AGENTS_DIR, or $PLUGIN_CACHE!
+if [[ "$SCRIPT_DIR" != "$PLUGIN_DEST" ]]; then
+  if [[ -e "$PLUGIN_DEST/.git" || -L "$PLUGIN_DEST/.git" ]]; then
+    echo "错误：目标目录 $PLUGIN_DEST 包含 .git 仓库或工作树（目录/文件），拒绝覆盖。请直接在 $PLUGIN_DEST 内运行 install.sh。" >&2
+    exit 1
+  fi
+fi
+if [[ -e "$PLUGIN_CACHE/.git" || -L "$PLUGIN_CACHE/.git" ]]; then
+  echo "错误：缓存目录 $PLUGIN_CACHE 包含 .git，拒绝覆盖。" >&2
+  exit 1
+fi
+
+copy_release_tree() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$dst"
+  for item in .codex-plugin .antigravity-plugin .claude-plugin .agents agents skills install.sh README.md .gitignore; do
+    if [[ -e "$src/$item" ]]; then
+      cp -R "$src/$item" "$dst/$item"
+    fi
+  done
+  find "$dst" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+  find "$dst" -name '*.py[cod]' -delete 2>/dev/null || true
+  find "$dst" -name '*.local.json' -delete 2>/dev/null || true
+  find "$dst" -name '.wda_state' -type d -exec rm -rf {} + 2>/dev/null || true
+  find "$dst" -name '.wda-derived-data' -type d -exec rm -rf {} + 2>/dev/null || true
+  find "$dst" -name '.page_map.json' -delete 2>/dev/null || true
+  find "$dst" -name 'artifacts' -type d -exec rm -rf {} + 2>/dev/null || true
+  find "$dst" -name 'qa-report' -type d -exec rm -rf {} + 2>/dev/null || true
+}
 
 echo "==> 1/6 安装 5 个本地移动测试 Skills 到 Codex ($SKILLS_DIR) ..."
 sync_skills_to_dir "$SKILLS_DIR"
@@ -56,15 +93,11 @@ echo "==> 3/6 同步 Codex 本地插件到 $PLUGIN_DEST 与缓存目录 ..."
 if [[ "$SCRIPT_DIR" != "$PLUGIN_DEST" ]]; then
   mkdir -p "$(dirname "$PLUGIN_DEST")"
   rm -rf "$PLUGIN_DEST"
-  cp -R "$SCRIPT_DIR" "$PLUGIN_DEST"
-  rm -rf "$PLUGIN_DEST/.git"
-  find "$PLUGIN_DEST" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+  copy_release_tree "$SCRIPT_DIR" "$PLUGIN_DEST"
 fi
 rm -rf "$(dirname "$PLUGIN_CACHE")"
 mkdir -p "$(dirname "$PLUGIN_CACHE")"
-cp -R "$PLUGIN_DEST" "$PLUGIN_CACHE"
-rm -rf "$PLUGIN_CACHE/.git"
-find "$PLUGIN_CACHE" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+copy_release_tree "$PLUGIN_DEST" "$PLUGIN_CACHE"
 
 echo "==> 4/6 注册 Codex 本地插件市场与 ~/.codex/config.toml ..."
 python3 - "$HOME" "$MARKETPLACE_FILE" "$CONFIG_FILE" "$AGENTS_DIR/mobile-app-agent.toml" <<'PY'
@@ -148,6 +181,7 @@ python3 -B "$SKILLS_DIR/app-test-design/scripts/merge_cases.py" --help >/dev/nul
 python3 -B "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-report/scripts/build_report.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" wda status >/dev/null
+python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" run-scenario --help >/dev/null
 if command -v lark-cli >/dev/null 2>&1; then
   echo "已检测到官方飞书 CLI (lark-cli)，支持优先走 CLI 并在异常时自动兜底飞书 MCP 拉取 PRD。"
 elif [[ -f "$HOME/.config/lark-mcp/config.json" ]]; then
@@ -160,6 +194,9 @@ python3 -B - "$SKILLS_DIR/app-test-runner/scripts" <<'PY'
 import sys
 
 sys.path.insert(0, sys.argv[1])
+import device_lease
+import scenario_contract
+import scenario_runner
 from local_device import discover_tools
 
 tools = discover_tools()

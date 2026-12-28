@@ -48,9 +48,22 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
    - `run-flow` 和 `run-suite` 的 `--error-retries` 默认 1（可设 0、1、2），仅对 `transient_infra` 在原引擎重置驱动或会话后重试。禁止盲目切换引擎或重试 `script_syntax`、`timeout_unknown`。
    - Maestro / WDA 在设备可用时用最多 5 秒尽力采集 `failure_ui.json`。检查 `run-flow` 的 `result.needs_diagnosis` 或 `run-suite` 的顶层 `needs_diagnosis` 数组，按 `screenshot_path` 和 `failure_ui_path` 找到现场证据。
    - **Agent 必须闭环**：有待诊断项时先查看失败截图和可用的 `failure_ui.json`，结合日志区分产品缺陷与执行方法问题。真实缺陷禁止改写流程绕过。执行方法问题优先使用稳定语义选择器、等待、滚动、替代输入或重置前置条件。禁止硬编码坐标、削弱或删除 PRD 断言。保留原始失败证据，另存结果，最多定向重试一轮。
+   - **跨端双机交易协同（`run-scenario`，两台设备两账号有状态联动）**：
+     - 当需求涉及“A 手机/账号 A 发起交易或提案 → 提取 `${order_id}` → B 手机/账号 B 接受/确认 → A 手机校验终态”（支持 Android 真机/模拟器与 iOS 真机/模拟器任意 16 种有序组合），**严禁复用 `run-suite --serials`**，必须走 `run-scenario`：
+       ```bash
+       # 先静态校验场景契约、阶段 YAML 与本地绑定（不碰设备）
+       python3 "$SKILL_ROOT/../app-test-runner/scripts/local_device.py" run-scenario \
+         --scenario ./scenario/scenario.json --bindings ~/.config/mobile-app-agent/bindings.local.json --validate-only
+       # 校验通过后正式编排执行，输出 scenario-manifest.json
+       python3 "$SKILL_ROOT/../app-test-runner/scripts/local_device.py" run-scenario \
+         --scenario ./scenario/scenario.json --bindings ~/.config/mobile-app-agent/bindings.local.json \
+         --out ./artifacts/scenario-01
+       ```
+     - 遵守 `scenario-launch-v1`：预登录态（`bindings.local.json` 置于仓库外且 `chmod 600`，严禁明文密码）、每角色仅冷启一次且 Stage 间保活不重杀、写前四态防串号核验、全局设备/账号排他锁与 SQLite 持久写日志（`write_once` 后严禁自动重试或切引擎重跑）、失败并行抓双端截图。
+     - 在 `$app-test-review` 阶段对关联了有效 `scenario.json` 的双机用例，使用 `lint_cases.py --scenario ./scenario/scenario.json` 精准豁免 `multi_device` 拦截。
    - **并发护栏**：`--serials id1,id2` 分片并发仅限**只读/无状态用例**或**不同测试账号设备**，同账号写数据场景严禁开启。
 5. **阶段五 · 离线报告（`$app-test-report`）**：
-   - 直接用 `run-suite` 产出的 `manifest.json`（建议同时传入 `--cases cases.json` 展示优先级与步骤对照表）渲染交付件：
+   - 直接用 `run-suite` 产出的 `manifest.json`（建议同时传入 `--cases cases.json` 展示优先级与步骤对照表）或 `run-scenario` 产出的 `scenario-manifest.json`（自动识别 `scenario-report-v1` 交易级口径）渲染交付件：
      ```bash
      python3 "$SKILL_ROOT/../app-test-report/scripts/build_report.py" ./artifacts/suite-01/manifest.json --cases ./cases.json --output-dir ./qa-report
      ```

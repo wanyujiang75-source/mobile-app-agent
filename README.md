@@ -1,4 +1,4 @@
-# Mobile App Agent v1.2.1（Codex / Antigravity / Claude Code 三端通用本地版）
+# Mobile App Agent v1.2.2（Codex / Antigravity / Claude Code 三端通用本地版）
 
 面向 **OpenAI Codex**、**Antigravity** 与 **Claude Code** 的本地移动端测试插件与技能套件，**无需部署线上平台**即可在本地完成：
 1. **飞书需求清洗 + 分模块用例设计**（`app-test-design`，`generate-test-cases` 内核）：`fetch_feishu_prd.py` 优先走官方 `lark-cli`（不可用自动兜底飞书 MCP），按模块分片生成 P0/P1/P2 原子用例（默认跳过埋点），经 `merge_cases.py` 与 `validate_cases.py` 合并校验为严格 6 字段 `cases.json`；
@@ -7,7 +7,8 @@
    - **极速探索 + 统一 YAML**：探索阶段优先用 [callstack/agent-device](https://github.com/callstack/agent-device) 的 `@ref` 精简快照（省 90%+ Token），统一输出干净通用的标准 **Maestro `.yaml`**（同时向后兼容 `.ad`）；
    - **平台智能双引擎（`--engine auto`）**：Android `.yaml` 优先走更快的 Maestro 2.12.1（含 `--no-reinstall-driver` 与全语法支持，缺 Maestro 时自动走 `agent-device`）；iOS `.yaml` 优先走 `agent-device --maestro` 共享单会话（无需预启动 WDA），遇超子集语法自动单条回退 WDA；
    - 两条路径均遵守 `launch-v1`，每次尝试前重启 App 且不清登录态。断言失败默认复现一次，根据失败现场 PNG 区分 `confirmed_defect` 与 `pending_confirmation`；
-4. **精装离线验收报告**（`app-test-report`）：从 `manifest.json`（可选附 `--cases cases.json`）渲染单文件离线 `report.html`（深蓝结论顶栏、KPI 卡、验收判断、筛选搜索、步骤对照表、306px 图廊与点击放大灯箱、自动缩图控体积）与结构化 `report.json`。
+   - **跨端双机多账号交易编排（`run-scenario`）**：针对“用户 A 在设备 A 发起交易/提案 → 传递动态 `${order_id}` → 用户 B 在设备 B 接受/确认 → 设备 A 验收终态”，支持 Android 真机/模拟器与 iOS 真机/模拟器任意 16 种有序双机组合，提供 `device_lease.py` 全局设备/账号排他锁、写前四态防串号核验、阶段保活（`scenario-launch-v1`）、SQLite 持久写日志（`write_once` 后严禁自动重试）与双端并行取证；
+4. **精装离线验收报告**（`app-test-report`）：从 `manifest.json`（可选附 `--cases cases.json`）或跨端 `scenario-manifest.json`（`scenario-report-v1`）渲染单文件离线 `report.html` 与结构化 `report.json`。
 
 ---
 
@@ -22,10 +23,10 @@ cd mobile-app-agent
 bash install.sh
 ```
 
-若收到离线压缩包 `mobile-app-agent-v1.2.1.tar.gz`：
+若收到离线压缩包 `mobile-app-agent-v1.2.2.tar.gz`：
 
 ```bash
-tar -xzf mobile-app-agent-v1.2.1.tar.gz
+tar -xzf mobile-app-agent-v1.2.2.tar.gz
 cd mobile-app-agent
 bash install.sh
 ```
@@ -110,7 +111,13 @@ python3 "$RUNNER" run-flow --engine auto --platform android --serial "$SERIAL" \
 python3 "$RUNNER" run-suite --engine auto --platform android --serial "$SERIAL" \
   --app-id "$APP_ID" --flows-dir ./flows --out ./artifacts/suite-01
 
-# 5. 生成离线精装 HTML / JSON 报告（建议附带 --cases cases.json 展示优先级与步骤对照表）
+# 4b. 可选：跨端双机多账号交易编排（先 --validate-only 静态校验，再正式编排，输出 scenario-manifest.json）
+python3 "$RUNNER" run-scenario --scenario ./scenario/scenario.json \
+  --bindings ~/.config/mobile-app-agent/bindings.local.json --validate-only
+python3 "$RUNNER" run-scenario --scenario ./scenario/scenario.json \
+  --bindings ~/.config/mobile-app-agent/bindings.local.json --out ./artifacts/scenario-01
+
+# 5. 生成离线精装 HTML / JSON 报告（单机套件可附 --cases cases.json；跨端直接传 scenario-manifest.json）
 python3 ~/.codex/skills/app-test-report/scripts/build_report.py ./artifacts/suite-01/manifest.json --cases cases.json --output-dir ./qa-report
 ```
 

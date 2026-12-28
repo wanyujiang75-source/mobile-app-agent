@@ -54,6 +54,27 @@ python3 "$RUNNER" run-flow --engine auto --platform android --serial "$SERIAL" \
 - **强制引擎**：显式传 `--engine agent-device` 可在 Android/iOS 均强制走 `agent-device`（不自动回退）；传 `--engine legacy` 强制走 Maestro / WDA。查看 `run-suite` 的 `engines_used` 或 `run-flow` 的 `result.engine` 确认实际路径。
 - **并发护栏**：仅对只读/无状态用例或不同账号的多台设备可传 `--serials id1,id2`；同账号写数据场景严禁并发分片。
 
+## 3.5 跨端双机多账号有状态交易协同（`run-scenario`）
+
+当测试场景需要**两台设备、两个不同账号共同完成一笔有状态联动**（如 A 手机发起交易/换卡提案 → 提取动态变量 `${order_id}` → B 手机条件轮询/刷新并接受 → A 手机校验终态）时，**严禁复用 `run-suite --serials`**，必须使用独立编排命令 `run-scenario`：
+
+```bash
+# 1. 静态预检（零设备调用）：校验 scenario-v1 契约、bindings.local.json 权限/防串号与全部阶段 YAML
+python3 "$RUNNER" run-scenario --scenario ./scenario/scenario.json \
+  --bindings ~/.config/mobile-app-agent/bindings.local.json --validate-only
+
+# 2. 正式跨端编排执行（支持 Android 真机/模拟器、iOS 真机/模拟器任意 16 种有序组合）
+python3 "$RUNNER" run-scenario --scenario ./scenario/scenario.json \
+  --bindings ~/.config/mobile-app-agent/bindings.local.json --out ./artifacts/scenario-01
+```
+
+**跨端交易强制护栏（`scenario-launch-v1`）**：
+1. **设备与账号硬隔离**：通过 `device_lease.py` 在全部命令入口（`run-scenario`/`run-suite`/`run-flow`/`inspect`/`wda`）按固定顺序加跨进程设备与账号排他锁；`devices` 自动同时探测 Android 真机/模拟器与 iOS 真机/已启动模拟器（`device_kind`）。
+2. **预登录与防串号核验**：`bindings.local.json` 必须保存在仓库与插件目录外且权限为 `0600`，**严禁存储明文密码**；首笔写操作前强制执行四态身份核对（`MATCH / LOGGED_OUT / MISMATCH / UNKNOWN`），并确保两端设备与账号互不相同。
+3. **阶段保活与 `submit_once` 写状态机**：每个角色仅在场景开始前冷启一次 App（严禁 `clearState` / `clearKeychain`），Stage 间保持前台不重杀；阶段 YAML 须带 `# scenario-stage-v1` 防误跑标记（普通 `run-flow`/`run-suite` 直接拒跑）；`write_once` 阶段写入全局 SQLite 持久日志，**一经发起严禁自动重试或切引擎回退**，结果不明记 `unknown` 并阻断重复重跑直至人工对账。
+4. **双端并行取证与交易级报告**：失败或终态时并行抓取双端截图与脱敏 UI 摘录，输出 `scenario-manifest.json`（`schema: scenario-report-v1`），整笔交易计为 1 条逻辑用例，直接交由 `build_report.py` 渲染离线报告。
+5. **支付边界**：默认仅允许站内虚拟/预置资产交易（`payment_policy: none`）；`ios_iap_sandbox` 仅限 iOS 真机静态配置，运行期默认 fail-closed 拦截。
+
 ## 4. 仅 legacy：常驻 WDA、精简 UI 树和页面地图
 
 已确定用 legacy 探索 iOS 时，可先启动一次 WDA（优先用 `test-without-building` 复用缓存）。纯 agent-device 套件无需这一步。用 `page-map` 复用同一构建的选择器，仅在新页面或缓存失效时用 `inspect --compact`，必要时再读原始 `tree.xml`。

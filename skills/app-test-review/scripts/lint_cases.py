@@ -36,12 +36,30 @@ CONCRETE_OBSERVABLE_HINTS = re.compile(
 )
 
 UNAUTOMATABLE_AUTO_RULES = [
-    ("real_payment", re.compile(r"真实(?:支付|扣费|扣款|购买)|App\s*Store\s*(?:支付|扣费)|Apple\s*Pay|Google\s*Play\s*(?:支付|扣费)|微信支付|支付宝支付|内购扣款", re.IGNORECASE),
-     "涉及真实商店/第三方支付扣费，单机自动化通常不可控，建议改为 manual 或限定到拉起支付面板前"),
+    (
+        "real_payment",
+        re.compile(
+            r"真实(?:支付|扣费|扣款|购买|资金|提现|转账)|App\s*Store\s*(?:支付|扣费)|Apple\s*Pay|"
+            r"Google\s*Play\s*(?:支付|扣费)|微信支付|支付宝支付|内购扣款|完成真实付款|"
+            r"(?:银行卡|信用卡|借记卡|储蓄卡|银联|PayPal|Stripe).{0,16}(?:支付|扣款|扣费|付款|密码)|"
+            r"(?:输入|验证)支付密码.{0,12}(?:扣款|扣费|支付|付款|确认)",
+            re.IGNORECASE,
+        ),
+        "涉及真实商店/银行卡/第三方支付扣费或资金划转，单机自动化不可控，建议改为 manual 或限定到拉起支付面板前",
+    ),
     ("otp_sms", re.compile(r"短信验证码|邮箱验证码|图形验证码|滑块验证|人脸识别|指纹识别|Face\s*ID|Touch\s*ID", re.IGNORECASE),
      "涉及外部验证码或生物识别，真机自动化通常受阻，建议改为 manual 或使用固定测试白名单账号"),
-    ("multi_device", re.compile(r"多端同步|另一台设备|双机|两台设备|跨设备同步|PC端.*同步|Web端.*同步", re.IGNORECASE),
-     "涉及多端/双机联动，单设备自动化无法完整闭环，建议改为 manual"),
+    (
+        "multi_device",
+        re.compile(
+            r"多端(?:同步|协同|联动|交易)|另一(?:台|部)?(?:手机|设备)|双机|双端|跨端|两(?:台|部)(?:手机|设备)|"
+            r"不同(?:手机|设备)|跨设备(?:同步|交易|联动)|PC端.*同步|Web端.*同步|"
+            r"[A甲]\s*设备.{0,40}[B乙]\s*设备|设备\s*[A甲].{0,40}设备\s*[B乙]|"
+            r"(?:[A甲]\s*用户|用户\s*[A甲]).{0,32}(?:[B乙]\s*用户|用户\s*[B乙]).{0,24}(?:交易|接受|确认|收款|同意)",
+            re.IGNORECASE,
+        ),
+        "涉及多端/双机协同，未关联通过校验的 scenario.json 时无法单机闭环，请改为 manual 或绑定 run-scenario",
+    ),
     ("backend_or_analytics", re.compile(r"埋点|上报事件|事件参数|打点|后端日志|服务端日志|数据库(?:记录|字段|落库)|BI报表", re.IGNORECASE),
      "涉及埋点上报或后端数据库校验，设备 UI 不可直接观测，建议拆分为 manual"),
     ("pure_visual", re.compile(r"像素级|视觉还原度|色值|字号间距|动效丝滑|过渡自然|审美|肉眼观察"),
@@ -53,7 +71,7 @@ AUTOMATABLE_MANUAL_HINTS = re.compile(
 )
 
 MANUAL_JUSTIFICATION_HINTS = re.compile(
-    r"支付|扣费|扣款|验证码|埋点|上报|视觉|动效|多端|另一台|双机|第三方|微信|支付宝|通知栏|推送|小组件|Widget|锁屏|桌面|生物识别|Face\s*ID|Touch\s*ID|相机拍照|蓝牙|定位欺骗",
+    r"支付|扣费|扣款|银行卡|验证码|埋点|上报|视觉|动效|多端|另一台|双机|双端|跨端|A\s*设备|B\s*设备|第三方|微信|支付宝|通知栏|推送|小组件|Widget|锁屏|桌面|生物识别|Face\s*ID|Touch\s*ID|相机拍照|蓝牙|定位欺骗",
     re.IGNORECASE,
 )
 
@@ -100,12 +118,21 @@ def lint_cases(
     cases: Any,
     requirement_ids: list[str] | None = None,
     profile: str = "regular",
+    *,
+    scenario_bindings: dict[str, set[str]] | None = None,
+    scenario_case_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(cases, list):
         raise ValueError("cases.json root must be a JSON array")
     if profile not in VALID_PROFILES:
         raise ValueError(f"unsupported profile: {profile}")
     effective_profile = "smoke" if profile == "admission" else profile
+
+    sc_map: dict[str, set[str] | None] = {}
+    for cid in (scenario_case_ids or set()):
+        sc_map[cid] = None
+    for cid, reqs in (scenario_bindings or {}).items():
+        sc_map[cid] = set(reqs)
 
     findings: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -152,6 +179,16 @@ def lint_cases(
         for req in reqs:
             if isinstance(req, str):
                 covered_reqs.add(req)
+        if requirement_ids:
+            req_set = set(requirement_ids)
+            missing_req = [r for r in reqs if isinstance(r, str) and r not in req_set]
+            if missing_req:
+                findings.append({
+                    "severity": "high",
+                    "code": "unknown_requirement_id",
+                    "case_id": cid,
+                    "message": f"引用了未声明的需求 ID: {missing_req}",
+                })
 
         if mode == "auto":
             auto_indices.append(idx)
@@ -197,9 +234,17 @@ def lint_cases(
                     "message": msg,
                 })
 
-        # 3. auto vs manual sanity check
+        # 3. auto vs manual sanity check (never early-break so multiple blockers stay visible)
+        bound_scenario = False
+        if cid in sc_map:
+            allowed_reqs = sc_map[cid]
+            if allowed_reqs is None or bool(set(r for r in reqs if isinstance(r, str)) & allowed_reqs):
+                bound_scenario = True
+
         if mode == "auto":
             for rule_name, pattern, msg in UNAUTOMATABLE_AUTO_RULES:
+                if rule_name == "multi_device" and bound_scenario:
+                    continue
                 if pattern.search(combined):
                     findings.append({
                         "severity": "high",
@@ -207,7 +252,6 @@ def lint_cases(
                         "case_id": cid,
                         "message": msg,
                     })
-                    break
             if DESTRUCTIVE_PATTERNS.search(combined):
                 destructive_auto_indices.append((idx, cid))
         elif mode == "manual":
@@ -407,13 +451,50 @@ def main() -> int:
         default="regular",
         help="Coverage profile: regular (default, checks P0/P1/P2 balance) or smoke (P0 + core P1)",
     )
+    parser.add_argument(
+        "--scenario",
+        action="append",
+        dest="scenarios",
+        type=Path,
+        help="Optional validated scenario-v1 JSON path(s); exempts multi_device rule ONLY when case_id & requirement_id match",
+    )
     parser.add_argument("--strict", action="store_true", help="Exit 1 when any high-severity finding exists")
     args = parser.parse_args()
 
     try:
         raw = args.source.read_text(encoding="utf-8")
         data = json.loads(raw)
-        result = lint_cases(data, args.requirements, profile=args.profile)
+
+        scenario_bindings: dict[str, set[str]] = {}
+        scenario_errors: list[dict[str, Any]] = []
+        if args.scenarios:
+            runner_scripts = Path(__file__).resolve().parents[2] / "app-test-runner" / "scripts"
+            if str(runner_scripts) not in sys.path:
+                sys.path.insert(0, str(runner_scripts))
+            from scenario_contract import ScenarioContractError, load_and_validate_scenario
+
+            seen_scenario_cases: set[str] = set()
+            for sc_path in args.scenarios:
+                try:
+                    compiled = load_and_validate_scenario(sc_path)
+                    if compiled.case_id in seen_scenario_cases:
+                        raise ScenarioContractError(f"multiple scenarios bound to same case_id '{compiled.case_id}'")
+                    seen_scenario_cases.add(compiled.case_id)
+                    scenario_bindings.setdefault(compiled.case_id, set()).add(compiled.requirement_id)
+                except ScenarioContractError as exc:
+                    scenario_errors.append({
+                        "severity": "high",
+                        "code": "invalid_scenario_contract",
+                        "case_id": "*",
+                        "message": f"关联场景 {sc_path.name} 静态校验失败：{exc}",
+                    })
+
+        result = lint_cases(data, args.requirements, profile=args.profile, scenario_bindings=scenario_bindings)
+        if scenario_errors:
+            result["findings"].extend(scenario_errors)
+            result["high_count"] += len(scenario_errors)
+            result["ok"] = False
+            result["fast_pass"] = False
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
