@@ -27,6 +27,18 @@ python3 <本技能目录>/scripts/fetch_feishu_prd.py "<FEISHU_URL>" --out-dir .
 - 如需画板预览图，加 `--download-previews`；如需单张文档配图，用 `lark-cli docs +media-download --token <FILE_TOKEN> --type media --output ./prd/assets/`；私有文档无权限时先 `lark-cli auth login` 再传 `--as user`。
 - 需求读取与取证细则见 [references/source-reading.md](references/source-reading.md)。
 
+### 数数（ThinkingData）埋点表提取与规格校验（用户要求测埋点时启用）
+
+当用户明确要求验证数数埋点，或提供了飞书电子表格（`/sheets/`）、飞书多维表格（`/base/`）、飞书知识库埋点表或本地 CSV/JSON 时，使用自带脚本自动提取清洗并编译校验 `tracking_spec.json`（`schema: tracking-spec-v1`）：
+
+```bash
+# 1. 拉取并清洗飞书表格 / 多维表格 / 本地 CSV（自动合并单元格下填、过滤废弃/删除线行、支持 --sheet 与 --version）
+python3 <本技能目录>/scripts/fetch_feishu_tracking.py "<FEISHU_SHEET_OR_BITABLE_URL>" --out-dir ./tracking [--version "1.8.0"]
+
+# 2. 基于 ./tracking/tracking_table.md 编写 ./tracking/tracking_spec.json 并严格静态校验
+python3 <本技能目录>/scripts/validate_tracking_spec.py ./tracking/tracking_spec.json --cases ./cases.json
+```
+
 ## 三、核心工作流程（规则账本 → 分模块分片编写 → 合并去重）
 
 1. **记录来源与范围**：明确本轮来源、版本、模式（`regular` / `smoke`）、输出位置与排除项。

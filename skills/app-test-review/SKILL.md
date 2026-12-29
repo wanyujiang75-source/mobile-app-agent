@@ -32,7 +32,7 @@ description: Fast 1-pass AI pre-review and quality lint for mobile test cases (c
    - 把“显示正常 / 页面正常 / 体验流畅 / 符合预期”改写成设备可直接断言的具体文本、控件状态、角标数值或页面跳转结果；
    - 显式标出隐式前置条件（如账号登录态、会员等级、VPN、已有测试数据）。
 4. **`auto` / `manual` 精准分流**
-   - **拦截假 `auto`**：真实商店/银行卡扣费、短信/邮箱验证码、生物识别、未绑定 `scenario.json` 的多端/双机联动、埋点/后端日志校验、纯视觉动效，一律改为 `manual` 并写明原因，避免真机卡死；若多端/双机交易用例已关联通过静态校验的 `scenario.json`，可通过 `--scenario ./scenario/scenario.json` 精准豁免 `multi_device` 拦截并路由至 `run-scenario`；
+   - **拦截假 `auto`**：真实商店/银行卡扣费、短信/邮箱验证码、生物识别、未绑定 `scenario.json` 的多端/双机联动、未绑定 `tracking_spec.json` 的埋点/后端日志校验、纯视觉动效，一律改为 `manual` 并写明原因，避免真机卡死；若多端/双机交易用例已关联通过静态校验的 `scenario.json`，可通过 `--scenario ./scenario/scenario.json` 精准豁免 `multi_device` 拦截并路由至 `run-scenario`；若埋点验收用例已绑定通过校验的 `tracking_spec.json`，可通过 `--tracking-spec ./tracking/tracking_spec.json` 精准豁免 `backend_or_analytics` 拦截并交由 `run-suite --tracking-spec` 自动伴随验收；
    - **捞回假 `manual`**：杀进程冷启（`stopApp`+`launchApp`）、长页滚动由 `$app-test-runner` 双端原生支持，应优先标为 `auto`；断网切飞行模式、横竖屏切换仅 Android（Maestro）原生支持，iOS legacy WDA 不支持，请按目标平台判定。
 5. **去重与防状态污染排序**
    - 合并高度重合的用例；
@@ -41,8 +41,9 @@ description: Fast 1-pass AI pre-review and quality lint for mobile test cases (c
 ## 执行命令
 
 ```bash
-# 1. 一键静态质检（0.05s；默认 regular 检查 P0/P1/P2 分层，冒烟可传 --profile smoke；跨端交易可附 --scenario）
-python3 <本技能目录>/scripts/lint_cases.py cases.json --requirement-id REQ-001 --profile regular [--scenario ./scenario/scenario.json]
+# 1. 一键静态质检（0.05s；默认 regular 检查 P0/P1/P2 分层，冒烟可传 --profile smoke；跨端交易可附 --scenario；数数埋点可附 --tracking-spec）
+python3 <本技能目录>/scripts/lint_cases.py cases.json --requirement-id REQ-001 --profile regular \
+  [--scenario ./scenario/scenario.json] [--tracking-spec ./tracking/tracking_spec.json]
 
 # 2. 按需原地修订 cases.json 后，一条命令完成契约 + 质量双复检
 python3 <app-test-design>/scripts/validate_cases.py cases.json --requirement-id REQ-001 \

@@ -9,6 +9,7 @@ Subcommands:
   run-flow     - Run one launch-v1 native .ad or Maestro YAML flow with 2nd-attempt reproduction.
   run-suite    - Reuse one agent-device session per device, with automatic legacy YAML fallback.
   run-scenario - Run a cross-device multi-account stateful trade scenario (scenario-launch-v1).
+  explore-fuzz - Run Bombadil LTL property-based autonomous exploration & shrinking on Android/iOS.
 """
 
 import argparse
@@ -56,8 +57,16 @@ from ios_probe import (
     list_ios_simulator_apps,
     validate_wda_url,
 )
+from explore_fuzz import find_bombadil_bin, run_explore_fuzz
 from scenario_contract import ScenarioContractError, is_scenario_stage_flow, load_and_validate_scenario
 from scenario_runner import RoleRuntime, run_scenario
+from tracking_verifier import (
+    TrackingSessionCollector,
+    load_thinkingdata_credentials,
+    reconcile_with_thinkingdata_openapi,
+    validate_tracking_spec,
+    verify_tracking_events,
+)
 
 SKILL_ROOT = SCRIPT_DIR.parent
 # Use the same evidence checks as the offline renderer bundled with this plugin.
@@ -139,6 +148,12 @@ def _diagnose_failure(status: str, log: str) -> str:
 
 
 FLOW_SUFFIXES = {".ad", ".yaml", ".yml"}
+MAESTRO_DRIVERS = ("dev.mobile.maestro.test", "dev.mobile.maestro")
+DRIVER_INSTALL_DENIED = re.compile(
+    r"INSTALL_FAILED_USER_RESTRICTED|INSTALL_CANCEL(?:ED|LED)_BY_USER"
+    r"|dev\.mobile\.maestro(?:\.test)?\s+was not installed|failed to install[^\n]*maestro",
+    re.I,
+)
 ENGINES = ("auto", "agent-device", "legacy")
 FOREGROUND_RE = re.compile(
     r"(?:topResumedActivity|mResumedActivity|mCurrentFocus)[^\n]*?\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)/"
@@ -265,6 +280,7 @@ def discover_tools() -> dict[str, str | list[str] | None]:
         "agent_device_plugins": discover_agent_device_plugins(),
         "adb": find_bin("adb", [r / "platform-tools/adb" for r in sdk_roots] + [Path("/opt/homebrew/bin/adb")]),
         "maestro": find_bin("maestro", [home / ".maestro/bin/maestro", Path("/opt/homebrew/bin/maestro")]),
+        "bombadil": find_bombadil_bin(),
         "xcrun": find_bin("xcrun", [Path("/usr/bin/xcrun")]),
         "xcodebuild": find_bin("xcodebuild", [Path("/usr/bin/xcodebuild")]),
         "iproxy": find_bin("iproxy", [Path("/opt/homebrew/bin/iproxy"), Path("/usr/local/bin/iproxy")]),
@@ -335,7 +351,10 @@ def _probe_one_android(adb: str, serial: str, state: str, meta: dict[str, str], 
             if m.group(1) not in IGNORED_ANDROID_PKGS:
                 entry["foreground_app"] = m.group(1)
                 break
-        entry["maestro_driver_ready"] = android_maestro_driver_ready(adb, serial)
+        drivers = inspect_android_maestro_drivers(adb, serial)
+        entry["maestro_driver_ready"] = drivers["ok"] and drivers["enabled"] == set(MAESTRO_DRIVERS)
+        if not drivers["ok"]:
+            entry["probe_error"] = drivers["error"][:200]
         if not fast:
             pkgs = run_text([adb, "-s", serial, "shell", "pm", "list", "packages", "-3", "-e", "--show-versioncode"], timeout=5.0)
             apps = [
@@ -345,16 +364,37 @@ def _probe_one_android(adb: str, serial: str, state: str, meta: dict[str, str], 
             ]
             entry["installed_apps"] = sorted(apps, key=lambda x: x["app_id"])[:30]
     except Exception as exc:
-        entry["probe_error"] = str(exc)[:200]
+        entry["probe_error"] = (entry.get("probe_error", "") + " " + str(exc)).strip()[:200]
     return entry
 
 
+def _android_driver_packages(adb: str, serial: str, *, enabled_only: bool) -> set[str]:
+    cmd = [adb, "-s", serial, "shell", "pm", "list", "packages"]
+    if enabled_only:
+        cmd.append("-e")
+    res = run_text([*cmd, "--user", "0", "dev.mobile.maestro"], timeout=3.0)
+    lines = {line.strip() for line in res.stdout.splitlines() if line.strip()}
+    if res.code or (not lines and res.stderr.strip()) or any(not line.startswith("package:") for line in lines):
+        detail = (res.stderr or res.stdout).strip() or f"exit {res.code}"
+        raise RuntimeError(f"Cannot list {'enabled ' if enabled_only else ''}dev.mobile.maestro "
+                           f"and dev.mobile.maestro.test for user 0 on {serial}: {detail[:500]}")
+    return {pkg for pkg in MAESTRO_DRIVERS if f"package:{pkg}" in lines}
+
+
+def inspect_android_maestro_drivers(adb: str, serial: str) -> dict:
+    try:
+        installed = _android_driver_packages(adb, serial, enabled_only=False)
+        enabled = _android_driver_packages(adb, serial, enabled_only=True)
+    except RuntimeError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "installed": installed, "enabled": enabled}
+
+
 def android_maestro_driver_ready(adb: str, serial: str) -> bool:
-    res = run_text([adb, "-s", serial, "shell", "pm", "list", "packages", "-e", "dev.mobile.maestro"], timeout=3.0)
-    if res.code != 0:
+    try:
+        return _android_driver_packages(adb, serial, enabled_only=True) == set(MAESTRO_DRIVERS)
+    except RuntimeError:
         return False
-    lines = {ln.strip() for ln in res.stdout.splitlines()}
-    return {"package:dev.mobile.maestro", "package:dev.mobile.maestro.test"} <= lines
 
 
 def list_android_devices(adb: str | None, *, serial_filter: str = "", fast: bool = False) -> list[dict]:
@@ -1216,7 +1256,10 @@ class _DeviceWorker:
         self.serial = serial
         self.session = ""
         self.shared_wda: _LocalWdaClient | None = None
-        self.skip_reinstall: bool | None = None
+        self.driver_prepared = False
+        self.maestro_started = False
+        self.driver_reinstalled = False
+        self.driver_abort = ""
         self.engines_used: set[str] = set()
 
     def _close_agent_session(self, session: str = "", state_dir: str = "") -> None:
@@ -1248,11 +1291,8 @@ class _DeviceWorker:
             return "agent-session-reset"
         if self.args.platform == "android":
             adb = self.tools["adb"]
-            for package in ("dev.mobile.maestro.test", "dev.mobile.maestro", self.args.app_id):
+            for package in (*MAESTRO_DRIVERS, self.args.app_id):
                 run_text([adb, "-s", self.serial, "shell", "am", "force-stop", package], timeout=3.0)
-            # Keep --no-reinstall-driver whenever both driver packages are installed
-            # (reinstalling on ColorOS/MIUI/OriginOS triggers blocking USB install prompts).
-            self.skip_reinstall = bool(adb and android_maestro_driver_ready(adb, self.serial))
             return "android-driver-reset"
         if self.shared_wda is not None:
             self.shared_wda.close()
@@ -1361,15 +1401,55 @@ class _DeviceWorker:
             if android:
                 _restore_android_device_state(self.tools["adb"], self.serial)
 
+    def _prepare_android_driver(self) -> None:
+        adb, maestro = self.tools.get("adb"), self.tools.get("maestro")
+        if not adb or not maestro:
+            raise RuntimeError("adb and maestro are required for Android execution")
+        help_result = run_text([maestro, "test", "--help"], timeout=30.0)
+        help_text = help_result.stdout + "\n" + help_result.stderr
+        if help_result.code:
+            raise RuntimeError(f"Cannot verify --no-reinstall-driver support with {maestro} test --help: "
+                               f"{help_text.strip()[-500:] or help_result.code}")
+        if not re.search(r"(?<![\w-])--(?:\[no-\]|no-)reinstall-driver(?![\w-])", help_text):
+            raise RuntimeError(f"Incompatible Maestro CLI ({maestro}): maestro test --help lacks "
+                               "--no-reinstall-driver. Upgrade Maestro before running Android flows.")
+
+        if not getattr(self.args, "reinstall_driver", False):
+            drivers = inspect_android_maestro_drivers(adb, self.serial)
+            if not drivers["ok"]:
+                raise RuntimeError(drivers["error"])
+            disabled = drivers["installed"] - drivers["enabled"]
+            if disabled:
+                raise RuntimeError(f"Disabled Maestro driver packages for user 0: {', '.join(sorted(disabled))}. "
+                                   "Re-enable them or pass --reinstall-driver.")
+            return
+
+        installed = _android_driver_packages(adb, self.serial, enabled_only=False)
+        for package in MAESTRO_DRIVERS:
+            if package not in installed:
+                continue
+            result = run_text([adb, "-s", self.serial, "uninstall", package], timeout=30.0)
+            if result.code or result.stdout.strip() != "Success":
+                detail = (result.stderr or result.stdout).strip() or f"exit {result.code}"
+                raise RuntimeError(f"Failed to uninstall {package} on {self.serial}: {detail[:500]}")
+        remaining = _android_driver_packages(adb, self.serial, enabled_only=False)
+        if remaining:
+            raise RuntimeError(f"Driver refresh failed: still installed for user 0: {', '.join(sorted(remaining))}")
+        self.driver_reinstalled = True
+
     def legacy_attempt(self, path: Path, text: str, case_dir: Path, attempt: int) -> dict:
         self._close_agent_session()
         self.engines_used.add("legacy")
         if self.args.platform == "android":
-            if self.skip_reinstall is None:
-                adb = self.tools.get("adb")
-                self.skip_reinstall = bool(adb and android_maestro_driver_ready(adb, self.serial))
-            return _run_android_attempt(self.tools, self.serial, self.args.app_id, path, case_dir, attempt,
-                                        skip_driver_reinstall=self.skip_reinstall)
+            if not self.driver_prepared and not self.driver_abort:
+                try:
+                    self._prepare_android_driver()
+                    self.driver_prepared = True
+                except (RuntimeError, OSError) as exc:
+                    self.driver_abort = str(exc)
+            if self.driver_abort:
+                return {"status": "error", "diagnosis": "unknown", "log": self.driver_abort, "screenshot": ""}
+            return _run_android_attempt(self, path, case_dir, attempt)
         if self.shared_wda is None:
             client = _LocalWdaClient(self.tools, self.serial, self.args.app_id, wda_url=self.args.wda_url,
                                      team_id=self.args.team_id, keep_daemon=True)
@@ -1460,17 +1540,13 @@ def _capture_failure_ui_snapshot(art_dir: Path, *, serial: str, adb: str = "", w
         return ""
 
 
-def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path, out_dir: Path, attempt: int, *, skip_driver_reinstall: bool) -> dict:
-    adb = tools["adb"]
-    maestro = tools["maestro"]
-    if not adb or not maestro:
-        raise RuntimeError("adb and maestro are required for Android execution")
+def _run_android_attempt(device: _DeviceWorker, flow_path: Path, out_dir: Path, attempt: int) -> dict:
+    adb, maestro = device.tools["adb"], device.tools["maestro"]
+    serial, app_id = device.serial, device.args.app_id
     art_dir = out_dir / f"attempt-{attempt}"
     art_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [maestro, "--udid", serial, "test", "--no-ansi", "--debug-output", str(art_dir)]
-    if skip_driver_reinstall:
-        cmd.append("--no-reinstall-driver")
-    cmd.append(str(flow_path))
+    cmd = [maestro, "--udid", serial, "test", "--no-ansi", "--debug-output", str(art_dir),
+           "--no-reinstall-driver", str(flow_path)]
     status = ""
     diagnosis = ""
     ui_path = ""
@@ -1478,12 +1554,23 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
         run_text([adb, "-s", serial, "shell", "am", "force-stop", app_id], timeout=5.0)
         run_text([adb, "-s", serial, "shell", "monkey", "-p", app_id, "-c", "android.intent.category.LAUNCHER", "1"], timeout=8.0)
         time.sleep(1.2)
+        device.maestro_started = True
         res = run_text(cmd, timeout=180.0)
         combined = (res.stdout + "\n" + res.stderr).strip()
         # Classify before truncation and before adding unrelated screenshot diagnostics.
-        status = "passed" if res.code == 0 else _classify_android_failure(combined)
-        diagnosis = _diagnose_failure(status, combined)
+        if res.code != 0 and (denial := DRIVER_INSTALL_DENIED.search(combined)):
+            reason = combined[denial.start():denial.start() + 200].splitlines()[0]
+            device.driver_abort = (
+                f"Maestro driver installation blocked on {serial} ({reason}). "
+                "Enable USB installation and approve the driver prompt once before rerunning."
+            )
+            status, diagnosis = "error", "unknown"
+        else:
+            status = "passed" if res.code == 0 else _classify_android_failure(combined)
+            diagnosis = _diagnose_failure(status, combined)
         combined = combined[-7000:]
+        if device.driver_abort:
+            combined += "\n" + device.driver_abort
         shot_path = art_dir / "screenshot.png"
         png_b64 = ""
         try:
@@ -1493,10 +1580,11 @@ def _run_android_attempt(tools: dict, serial: str, app_id: str, flow_path: Path,
             combined += f"\nscreenshot error: {str(exc)[:500]}"
     finally:
         # Release Maestro's Android UiAutomation slot so subsequent agent-device cases do not contend
-        run_text([adb, "-s", serial, "shell", "am", "force-stop", "dev.mobile.maestro.test"], timeout=3.0)
-        run_text([adb, "-s", serial, "shell", "am", "force-stop", "dev.mobile.maestro"], timeout=3.0)
+        for package in MAESTRO_DRIVERS:
+            run_text([adb, "-s", serial, "shell", "am", "force-stop", package], timeout=3.0)
         try:
-            if status in {"failed", "error"} and diagnosis not in {"script_syntax", "transient_infra"}:
+            if (not device.driver_abort and status in {"failed", "error"}
+                    and diagnosis not in {"script_syntax", "transient_infra"}):
                 ui_path = _capture_failure_ui_snapshot(art_dir, serial=serial, adb=adb)
         finally:
             _restore_android_device_state(adb, serial)
@@ -1664,16 +1752,23 @@ def _execute_single_case(
     max_error_retries = max(0, int(getattr(device.args, "error_retries", 1)))
     attempt_no = 1
     result, diagnosis = checked_attempt(attempt_no)
+    latest_log = result["log"]
     while (result["status"] == "error" and diagnosis == "transient_infra"
            and attempt_no - 1 < max_error_retries):
         action = device.recover_for_retry(engine, diagnosis)
         previous = result["log"]
         attempt_no += 1
         result, diagnosis = checked_attempt(attempt_no)
+        latest_log = result["log"]
         result["log"] = (
             f"{previous}\n[Attempt {attempt_no - 1}: error (transient_infra)] [Recovery: {action}] "
             f"[Attempt {attempt_no} (error-retry): {result['status']}]\n{result['log']}"
         )
+
+    if (attempt_no > 1 and engine == "legacy" and device.args.platform == "android"
+            and result["status"] == "error" and not device.driver_abort
+            and re.search(r"driver|grpc|instrumentation|\bUNAVAILABLE\b", latest_log, re.I)):
+        result["log"] += "\nIf Maestro was recently upgraded, try --reinstall-driver."
 
     if result["status"] == "failed" and diagnosis != "locator_or_interaction" and device.args.repro:
         attempt_no += 1
@@ -1713,31 +1808,177 @@ def _execute_single_case(
     return case_record, shot_path, engine, result.get("failure_ui_path", "")
 
 
+def _validate_driver_refresh(args, paths) -> None:
+    if not getattr(args, "reinstall_driver", False):
+        return
+    if args.platform != "android" or args.engine == "agent-device":
+        raise ValueError("--reinstall-driver requires --platform android and a Maestro-capable engine (auto or legacy)")
+    if all(path.expanduser().resolve().suffix.lower() == ".ad" for path in paths):
+        raise ValueError("--reinstall-driver requires a Maestro YAML flow; .ad flows use agent-device")
+
+
+def _load_tracking_spec(spec_path: str) -> dict | None:
+    if not spec_path:
+        return None
+    resolved = Path(spec_path).expanduser().resolve()
+    spec = json.loads(resolved.read_text(encoding="utf-8"))
+    ok, errors = validate_tracking_spec(spec)
+    if not ok:
+        raise ValueError(f"invalid --tracking-spec ({resolved.name}): {'; '.join(errors)}")
+    return spec
+
+
+def _write_tracking_events_jsonl(out_dir: Path, captured_by_case: dict[str, list[dict]]) -> Path:
+    path = out_dir / "tracking_events.jsonl"
+    lines: list[str] = []
+    for cid, events in captured_by_case.items():
+        for ev in events:
+            lines.append(json.dumps({"case_id": cid, "event": ev}, ensure_ascii=False))
+    atomic_write(path, ("\n".join(lines) + "\n") if lines else "")
+    return path
+
+
+def _merge_upload_receipts(receipts_list: list[dict]) -> dict | None:
+    if not receipts_list:
+        return None
+    merged = {
+        "app_id_suffixes": [],
+        "post_urls": [],
+        "http_codes": [],
+        "response_codes": [],
+        "flush_count": 0,
+        "last_queue_left": None,
+        "errors": [],
+    }
+    for r in receipts_list:
+        if not isinstance(r, dict):
+            continue
+        for k in ("app_id_suffixes", "post_urls", "errors"):
+            for item in (r.get(k) or []):
+                if item not in merged[k]:
+                    merged[k].append(item)
+        merged["http_codes"].extend(r.get("http_codes") or [])
+        merged["response_codes"].extend(r.get("response_codes") or [])
+        merged["flush_count"] += int(r.get("flush_count") or 0)
+        if r.get("last_queue_left") is not None:
+            merged["last_queue_left"] = max(
+                int(merged["last_queue_left"] or 0), int(r["last_queue_left"])
+            )
+    return merged
+
+
+def _run_layer3_reconciliation(args, captured_by_case: dict[str, list[dict]], tracking_spec: dict | None = None) -> dict | None:
+    ta_table = str(getattr(args, "ta_table", "") or os.environ.get("TA_TABLE", "")).strip()
+    explicit_url = str(getattr(args, "ta_query_url", "") or "").strip()
+    explicit_tok = str(getattr(args, "ta_project_token", "") or "").strip()
+    if not (ta_table or explicit_url or explicit_tok or os.environ.get("TA_QUERY_URL")):
+        return None
+    ta_url, ta_token = load_thinkingdata_credentials(
+        query_url=explicit_url,
+        project_token=explicit_tok,
+    )
+    if not (ta_url and ta_token):
+        return None
+    flat_events = [ev for evs in captured_by_case.values() for ev in evs]
+    table_name = ta_table or "v_event"
+    user_table = str(getattr(args, "ta_user_table", "") or os.environ.get("TA_USER_TABLE", "")).strip()
+    return reconcile_with_thinkingdata_openapi(
+        query_url=ta_url,
+        project_token=ta_token,
+        captured_events=flat_events,
+        table_name=table_name,
+        user_table_name=user_table,
+        spec=tracking_spec,
+        wait_s=float(getattr(args, "ta_wait_s", 0.0) or 0.0),
+    )
+
+
+def _tracking_collector_run_cmd():
+    # Use live real-time streaming logcat on real runs; honor monkeypatched run_text in unit tests.
+    return None if getattr(run_text, "__module__", "") == __name__ else run_text
+
+
 def cmd_run_flow(args) -> int:
+    _validate_driver_refresh(args, [Path(args.flow)])
+    tracking_spec = _load_tracking_spec(getattr(args, "tracking_spec", ""))
     tools = discover_tools()
     flow = _Flow.load(Path(args.flow), args.engine, tools, platform=args.platform)
     out_dir = Path(args.out).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tracking_summary = None
+    tracking_events_path = ""
     with acquire_leases([device_resource_key(args.platform, args.serial)], command="run-flow"):
         device = _DeviceWorker(tools, args, args.serial)
+        collector = (
+            TrackingSessionCollector(
+                platform=args.platform,
+                serial=args.serial,
+                adb_bin=tools.get("adb") or "",
+                run_cmd=_tracking_collector_run_cmd(),
+            )
+            if tracking_spec is not None
+            else None
+        )
         try:
+            if collector is not None:
+                collector.begin_case()
             case_record, shot_path, engine, ui_path = _execute_single_case(
                 device, case_id=args.case_id, title=args.title or args.case_id, requirement_id=args.requirement_id,
                 flow=flow, out_dir=out_dir,
             )
+            if collector is not None and tracking_spec is not None:
+                captured = collector.end_case()
+                flush_timeout = float((tracking_spec.get("upload_rules") or {}).get("flush_timeout_s", 18.0))
+                upload_receipts = collector.flush_and_collect_receipts(timeout_s=flush_timeout)
+                by_case = {args.case_id: captured}
+                tracking_events_path = str(_write_tracking_events_jsonl(out_dir, by_case))
+                platform_rec = _run_layer3_reconciliation(args, by_case, tracking_spec)
+                tracking_summary = verify_tracking_events(
+                    tracking_spec,
+                    by_case,
+                    capture_status=collector.capture_status,
+                    capture_note=collector.capture_note,
+                    upload_receipts=upload_receipts,
+                    platform_reconciliation=platform_rec,
+                )
+                atomic_write(
+                    out_dir / "tracking_summary.json",
+                    json.dumps(tracking_summary, ensure_ascii=False, indent=2) + "\n",
+                )
         finally:
+            if collector is not None:
+                collector.close()
             device.close()
 
     summary = {k: v for k, v in case_record.items() if k != "screenshot"}
     summary["has_screenshot"] = bool(case_record["screenshot"])
     summary["screenshot_path"] = shot_path
     summary["failure_ui_path"] = ui_path
-    summary["skip_driver_reinstall"] = bool(device.skip_reinstall)
+    summary["skip_driver_reinstall"] = device.maestro_started
+    summary["driver_reinstalled"] = device.driver_reinstalled
     summary["engine"] = engine
+    if tracking_summary is not None:
+        summary["tracking_summary"] = tracking_summary
+        summary["tracking_events_path"] = tracking_events_path
     print(json.dumps({"ok": True, "result": summary}, ensure_ascii=False, indent=2))
-    return 0 if case_record["status"] == "passed" else 1
+    tracking_failed = tracking_summary is not None and (
+        tracking_summary["metrics"]["failed"] > 0
+        or tracking_summary["metrics"].get("upload_failed", 0) > 0
+        or tracking_summary["metrics"].get("platform_failed", 0) > 0
+    )
+    return 0 if case_record["status"] == "passed" and not tracking_failed else 1
 
 
-def _write_manifest(out_dir: Path, *, project_id: str, requirement_id: str, app_id: str, serial: str, cases: list[dict]) -> Path:
+def _write_manifest(
+    out_dir: Path,
+    *,
+    project_id: str,
+    requirement_id: str,
+    app_id: str,
+    serial: str,
+    cases: list[dict],
+    tracking_summary: dict | None = None,
+) -> Path:
     statuses = {c["status"] for c in cases}
     if not cases:
         run_status = "error"
@@ -1765,6 +2006,8 @@ def _write_manifest(out_dir: Path, *, project_id: str, requirement_id: str, app_
         "run_status": run_status,
         "cases": cases,
     }
+    if tracking_summary is not None:
+        manifest["tracking_summary"] = tracking_summary
     manifest_path = out_dir / "manifest.json"
     payload = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
     if len(payload.encode("utf-8")) > MAX_MANIFEST_BYTES:
@@ -1776,6 +2019,7 @@ def _write_manifest(out_dir: Path, *, project_id: str, requirement_id: str, app_
 
 
 def cmd_run_suite(args) -> int:
+    tracking_spec = _load_tracking_spec(getattr(args, "tracking_spec", ""))
     tools = discover_tools()
     out_dir = Path(args.out).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1816,6 +2060,7 @@ def cmd_run_suite(args) -> int:
     if not all(identifier(v) for v in (args.project_id, args.requirement_id, args.app_id, *serials)):
         raise ValueError("invalid project, requirement, app or device ID for the report")
 
+    _validate_driver_refresh(args, (item["flow"] for item in items))
     # Preflight the entire shard set before starting a device or writing any evidence.
     seen = set()
     for item in items:
@@ -1833,11 +2078,34 @@ def cmd_run_suite(args) -> int:
     results_by_id: dict[str, dict] = {}
     review_by_id: dict[str, dict] = {}
     engines_used = set()
+    tracking_by_case: dict[str, list[dict]] = {}
+    tracking_receipts_list: list[dict] = []
+    tracking_capture_status = "ok"
+    tracking_capture_notes: list[str] = []
 
     def worker(worker_serial: str, shard: list[dict]):
+        nonlocal tracking_capture_status
         device = _DeviceWorker(tools, args, worker_serial)
+        collector = (
+            TrackingSessionCollector(
+                platform=args.platform,
+                serial=worker_serial,
+                adb_bin=tools.get("adb") or "",
+                run_cmd=_tracking_collector_run_cmd(),
+            )
+            if tracking_spec is not None
+            else None
+        )
         try:
+            if collector is not None and collector.capture_status != "ok":
+                with lock:
+                    tracking_capture_status = collector.capture_status
+                    if collector.capture_note:
+                        tracking_capture_notes.append(collector.capture_note)
             for item in shard:
+                captured_events: list[dict] = []
+                if collector is not None:
+                    collector.begin_case()
                 try:
                     rec, shot_path, _, ui_path = _execute_single_case(
                         device, case_id=item["id"], title=item["title"], requirement_id=item["requirement_id"],
@@ -1856,7 +2124,12 @@ def cmd_run_suite(args) -> int:
                         "screenshot": "",
                     }
                     shot_path = ui_path = ""
+                finally:
+                    if collector is not None:
+                        captured_events = collector.end_case()
                 with lock:
+                    if collector is not None:
+                        tracking_by_case[item["id"]] = captured_events
                     if rec.get("needs_diagnosis"):
                         review_by_id[rec["id"]] = {
                             "id": rec["id"], "status": rec["status"], "diagnosis": rec["diagnosis"],
@@ -1873,7 +2146,14 @@ def cmd_run_suite(args) -> int:
                         serial=serials[0],
                         cases=ordered,
                     )
+            if collector is not None and tracking_spec is not None:
+                flush_timeout = float((tracking_spec.get("upload_rules") or {}).get("flush_timeout_s", 18.0))
+                rec_out = collector.flush_and_collect_receipts(timeout_s=flush_timeout)
+                with lock:
+                    tracking_receipts_list.append(rec_out)
         finally:
+            if collector is not None:
+                collector.close()
             device.close()
 
     shards = [items[i::len(serials)] for i in range(len(serials))]
@@ -1888,6 +2168,26 @@ def cmd_run_suite(args) -> int:
                     fut.result()
 
     ordered_cases = [results_by_id[it["id"]] for it in items if it["id"] in results_by_id]
+    tracking_summary = None
+    tracking_events_path = ""
+    if tracking_spec is not None:
+        ordered_tracking = {it["id"]: tracking_by_case.get(it["id"], []) for it in items}
+        tracking_events_path = str(_write_tracking_events_jsonl(out_dir, ordered_tracking))
+        merged_receipts = _merge_upload_receipts(tracking_receipts_list)
+        platform_rec = _run_layer3_reconciliation(args, ordered_tracking, tracking_spec)
+        tracking_summary = verify_tracking_events(
+            tracking_spec,
+            ordered_tracking,
+            capture_status=tracking_capture_status,
+            capture_note="; ".join(dict.fromkeys(tracking_capture_notes)),
+            upload_receipts=merged_receipts,
+            platform_reconciliation=platform_rec,
+        )
+        atomic_write(
+            out_dir / "tracking_summary.json",
+            json.dumps(tracking_summary, ensure_ascii=False, indent=2) + "\n",
+        )
+
     manifest_path = _write_manifest(
         out_dir,
         project_id=args.project_id,
@@ -1895,6 +2195,7 @@ def cmd_run_suite(args) -> int:
         app_id=args.app_id,
         serial=serials[0],
         cases=ordered_cases,
+        tracking_summary=tracking_summary,
     )
     counts = {
         "total": len(ordered_cases),
@@ -1904,15 +2205,24 @@ def cmd_run_suite(args) -> int:
         "confirmed_defects": sum(c.get("defect_label") == "confirmed_defect" for c in ordered_cases),
         "pending_defects": sum(c.get("defect_label") == "pending_confirmation" for c in ordered_cases),
     }
-    print(json.dumps({
+    output_payload = {
         "ok": True,
         "manifest_path": str(manifest_path),
         "serials": serials,
         "engines_used": sorted(engines_used),
         "summary": counts,
         "needs_diagnosis": [review_by_id[c["id"]] for c in ordered_cases if c["id"] in review_by_id],
-    }, ensure_ascii=False, indent=2))
-    return 0 if counts["failed"] == 0 and counts["error"] == 0 else 1
+    }
+    if tracking_summary is not None:
+        output_payload["tracking_summary"] = tracking_summary
+        output_payload["tracking_events_path"] = tracking_events_path
+    print(json.dumps(output_payload, ensure_ascii=False, indent=2))
+    tracking_failed = tracking_summary is not None and (
+        tracking_summary["metrics"]["failed"] > 0
+        or tracking_summary["metrics"].get("upload_failed", 0) > 0
+        or tracking_summary["metrics"].get("platform_failed", 0) > 0
+    )
+    return 0 if counts["failed"] == 0 and counts["error"] == 0 and not tracking_failed else 1
 
 
 def _verify_scenario_role_device(tools: dict, rt: RoleRuntime) -> tuple[bool, str]:
@@ -1977,6 +2287,34 @@ def cmd_run_scenario(args) -> int:
     return code
 
 
+def cmd_explore_fuzz(args) -> int:
+    tools = discover_tools()
+    code, payload = run_explore_fuzz(
+        platform=args.platform,
+        serial=args.serial,
+        app_id=args.app_id,
+        out_dir=Path(args.out),
+        tools=tools,
+        spec_path=Path(args.spec) if args.spec else None,
+        mode=args.mode,
+        duration=args.duration,
+        run_duration=args.run_duration,
+        exit_on_violation=not args.continue_on_violation,
+        shrink=bool(args.shrink),
+        shrink_timeout=args.shrink_timeout,
+        swarm=bool(args.swarm),
+        weights_path=Path(args.weights) if args.weights else None,
+        allow_logout=bool(args.allow_logout),
+        deny_pattern=args.deny_pattern or "",
+        focus_texts=list(args.focus_text or []),
+        enable_tracking_log=bool(args.enable_tracking_log),
+        no_screenshots=bool(args.no_screenshots),
+        stall_timeout_ms=args.stall_timeout_ms,
+    )
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return code
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2036,10 +2374,27 @@ def main() -> int:
     p_suite.add_argument("--out", default="./artifacts/suite")
     p_suite.add_argument("--no-repro", dest="repro", action="store_false", default=True)
     for command in (p_run, p_suite):
+        command.add_argument("--reinstall-driver", action="store_true",
+                             help="Android only: run adb uninstall for installed dev.mobile.maestro.test and "
+                                  "dev.mobile.maestro once per device before its first Maestro execution. "
+                                  "Device-wide across Android users, clears driver data. "
+                                  "Every Maestro test uses --no-reinstall-driver.")
         command.add_argument("--error-retries", type=int, choices=[0, 1, 2], default=1,
                              help="Same-engine recovery retries for transient_infra errors only (default: 1)")
         command.add_argument("--engine", choices=ENGINES, default="auto",
                              help="auto (default): Android YAML prefers Maestro when installed (else agent-device); iOS YAML prefers agent-device with WDA fallback")
+        command.add_argument("--tracking-spec", default="",
+                             help="Optional validated tracking_spec.json (tracking-spec-v1) to collect and verify ThinkingData SDK events during execution")
+        command.add_argument("--ta-query-url", default="",
+                             help="Optional Layer 3 ThinkingData OpenAPI base or /querySql URL (or env TA_QUERY_URL / thinkingdata.local.json)")
+        command.add_argument("--ta-project-token", default="",
+                             help="Optional Layer 3 ThinkingData Root/Project Token (or env TA_PROJECT_TOKEN / thinkingdata.local.json)")
+        command.add_argument("--ta-table", default="",
+                             help="Optional Layer 3 ThinkingData SQL event table (e.g. ta.v_event_15); enables Layer 3 with local credentials")
+        command.add_argument("--ta-user-table", default="",
+                             help="Optional Layer 3 ThinkingData SQL user table (auto-derived e.g. ta.v_user_15 if omitted)")
+        command.add_argument("--ta-wait-s", type=float, default=3.0,
+                             help="Optional seconds to wait after flush before Layer 3 ThinkingData SQL query (default: 3.0)")
 
     p_scen = sub.add_parser("run-scenario", help="Execute a cross-device multi-account stateful trade scenario")
     p_scen.add_argument("--scenario", required=True, help="Path to scenario.json (schema: scenario-v1)")
@@ -2050,6 +2405,27 @@ def main() -> int:
     )
     p_scen.add_argument("--out", default="./artifacts/scenario", help="Output directory for evidence and scenario-manifest.json")
     p_scen.add_argument("--validate-only", action="store_true", help="Statically validate scenario, bindings, and stage YAMLs without touching devices")
+
+    p_exp = sub.add_parser("explore-fuzz", help="Run Bombadil LTL property-based autonomous exploration on Android/iOS")
+    p_exp.add_argument("--platform", choices=["android", "ios"], required=True)
+    p_exp.add_argument("--serial", required=True, help="Android serial or iOS UDID")
+    p_exp.add_argument("--app-id", required=True, help="Target Android package or iOS bundle ID")
+    p_exp.add_argument("--spec", default="", help="Optional Bombadil TypeScript spec (.spec.ts); defaults to built-in baseline invariants")
+    p_exp.add_argument("--mode", choices=["test", "fuzz"], default="test", help="test: single continuous session (default for mobile); fuzz: multi-run campaign")
+    p_exp.add_argument("--duration", default="3m", help="Total exploration time limit, e.g. 60s, 3m, 10m (default: 3m)")
+    p_exp.add_argument("--run-duration", default="90s", help="Per-run time limit in --mode fuzz (default: 90s)")
+    p_exp.add_argument("--continue-on-violation", action="store_true", help="Keep exploring after first property violation")
+    p_exp.add_argument("--shrink", action="store_true", help="Automatically run bombadil external shrink on first violated property")
+    p_exp.add_argument("--shrink-timeout", default="2m", help="Time limit for automatic shrinking (default: 2m)")
+    p_exp.add_argument("--swarm", action="store_true", help="Enable Bombadil swarm action subsetting in --mode fuzz")
+    p_exp.add_argument("--weights", default="", help="Optional Bombadil learned action weights JSON path (--mode fuzz)")
+    p_exp.add_argument("--allow-logout", action="store_true", help="Allow explorer to tap logout controls")
+    p_exp.add_argument("--deny-pattern", default="", help="Extra regex of button labels to hide from exploration")
+    p_exp.add_argument("--focus-text", action="append", default=[], help="Feature keyword(s) to prioritize during exploration (repeatable)")
+    p_exp.add_argument("--enable-tracking-log", action="store_true", help="Capture Android ThinkingData logcat events into MobileState.tracking_events")
+    p_exp.add_argument("--no-screenshots", action="store_true", help="Disable per-step screenshot blobs to maximize throughput")
+    p_exp.add_argument("--stall-timeout-ms", type=int, default=45000, help="Bombadil per-step stall timeout in ms (default: 45000)")
+    p_exp.add_argument("--out", default="./artifacts/explore", help="Output directory for traces, repro YAMLs, and explore-manifest.json")
 
     args = parser.parse_args()
     if args.command == "devices":
@@ -2065,6 +2441,8 @@ def main() -> int:
             return cmd_run_flow(args)
         if args.command == "run-scenario":
             return cmd_run_scenario(args)
+        if args.command == "explore-fuzz":
+            return cmd_explore_fuzz(args)
         return cmd_run_suite(args)
     except (OSError, ValueError, DeviceLeaseError, ScenarioContractError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)

@@ -35,9 +35,14 @@ sync_skills_to_dir() {
   chmod +x \
     "$target_dir/app-test-design/scripts/validate_cases.py" \
     "$target_dir/app-test-design/scripts/fetch_feishu_prd.py" \
+    "$target_dir/app-test-design/scripts/fetch_feishu_tracking.py" \
+    "$target_dir/app-test-design/scripts/validate_tracking_spec.py" \
     "$target_dir/app-test-design/scripts/merge_cases.py" \
     "$target_dir/app-test-review/scripts/lint_cases.py" \
     "$target_dir/app-test-runner/scripts/local_device.py" \
+    "$target_dir/app-test-runner/scripts/bombadil_mobile_driver.py" \
+    "$target_dir/app-test-runner/scripts/explore_fuzz.py" \
+    "$target_dir/app-test-runner/scripts/tracking_verifier.py" \
     "$target_dir/app-test-report/scripts/build_report.py"
 }
 
@@ -177,11 +182,15 @@ fi
 
 echo "==> 6/6 自检脚本运行..."
 python3 -B "$SKILLS_DIR/app-test-design/scripts/fetch_feishu_prd.py" --help >/dev/null
+python3 -B "$SKILLS_DIR/app-test-design/scripts/fetch_feishu_tracking.py" --help >/dev/null
+python3 -B "$SKILLS_DIR/app-test-design/scripts/validate_tracking_spec.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-design/scripts/merge_cases.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-review/scripts/lint_cases.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-report/scripts/build_report.py" --help >/dev/null
+python3 -B "$SKILLS_DIR/app-test-runner/scripts/tracking_verifier.py" --help >/dev/null
 python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" wda status >/dev/null
 python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" run-scenario --help >/dev/null
+python3 -B "$SKILLS_DIR/app-test-runner/scripts/local_device.py" explore-fuzz --help >/dev/null
 if command -v lark-cli >/dev/null 2>&1; then
   echo "已检测到官方飞书 CLI (lark-cli)，支持优先走 CLI 并在异常时自动兜底飞书 MCP 拉取 PRD。"
 elif [[ -f "$HOME/.config/lark-mcp/config.json" ]]; then
@@ -194,9 +203,12 @@ python3 -B - "$SKILLS_DIR/app-test-runner/scripts" <<'PY'
 import sys
 
 sys.path.insert(0, sys.argv[1])
+import bombadil_mobile_driver
 import device_lease
+import explore_fuzz
 import scenario_contract
 import scenario_runner
+import tracking_verifier
 from local_device import discover_tools
 
 tools = discover_tools()

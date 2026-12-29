@@ -48,8 +48,10 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
    - `run-flow` 和 `run-suite` 的 `--error-retries` 默认 1（可设 0、1、2），仅对 `transient_infra` 在原引擎重置驱动或会话后重试。禁止盲目切换引擎或重试 `script_syntax`、`timeout_unknown`。
    - Maestro / WDA 在设备可用时用最多 5 秒尽力采集 `failure_ui.json`。检查 `run-flow` 的 `result.needs_diagnosis` 或 `run-suite` 的顶层 `needs_diagnosis` 数组，按 `screenshot_path` 和 `failure_ui_path` 找到现场证据。
    - **Agent 必须闭环**：有待诊断项时先查看失败截图和可用的 `failure_ui.json`，结合日志区分产品缺陷与执行方法问题。真实缺陷禁止改写流程绕过。执行方法问题优先使用稳定语义选择器、等待、滚动、替代输入或重置前置条件。禁止硬编码坐标、削弱或删除 PRD 断言。保留原始失败证据，另存结果，最多定向重试一轮。
-   - **跨端双机交易协同（`run-scenario`，两台设备两账号有状态联动）**：
-     - 当需求涉及“A 手机/账号 A 发起交易或提案 → 提取 `${order_id}` → B 手机/账号 B 接受/确认 → A 手机校验终态”（支持 Android 真机/模拟器与 iOS 真机/模拟器任意 16 种有序组合），**严禁复用 `run-suite --serials`**，必须走 `run-scenario`：
+   - **跨端双机 / 单机切号交易协同（`run-scenario`，两账号有状态联动）**：
+     - 当需求涉及“A 发起交易或提案 → 提取 `${order_id}` → B 接受/拒绝 → 核对终态”时，**严禁复用 `run-suite --serials`**，必须走 `run-scenario`：
+       - **跨端双机（`execution_mode: "multi_device"`，默认）**：支持 Android 真机/模拟器与 iOS 真机/模拟器任意 16 种有序组合，可测真并发冲突与双端并行取证；
+       - **单机切号（`execution_mode: "single_device_switch"`）**：仅 1 台设备且测试包支持账密/免密邮箱登录时，允许双角色复用同一设备并通过显式 `switch_account` 阶段串行切号（切号前落盘原角色分时截图、切号后强制四态身份校验、末尾切回初始账号；`lint_cases.py --scenario` 自动纳入 `destructive_order` 排至套件末尾）。
        ```bash
        # 先静态校验场景契约、阶段 YAML 与本地绑定（不碰设备）
        python3 "$SKILL_ROOT/../app-test-runner/scripts/local_device.py" run-scenario \
@@ -59,8 +61,10 @@ description: 点名 @Mobile App Agent 或 $mobile-app-agent 时启用：设计�
          --scenario ./scenario/scenario.json --bindings ~/.config/mobile-app-agent/bindings.local.json \
          --out ./artifacts/scenario-01
        ```
-     - 遵守 `scenario-launch-v1`：预登录态（`bindings.local.json` 置于仓库外且 `chmod 600`，严禁明文密码）、每角色仅冷启一次且 Stage 间保活不重杀、写前四态防串号核验、全局设备/账号排他锁与 SQLite 持久写日志（`write_once` 后严禁自动重试或切引擎重跑）、失败并行抓双端截图。
-     - 在 `$app-test-review` 阶段对关联了有效 `scenario.json` 的双机用例，使用 `lint_cases.py --scenario ./scenario/scenario.json` 精准豁免 `multi_device` 拦截。
+     - 遵守 `scenario-launch-v1`：`bindings.local.json` 置于仓库外且 `chmod 600`（严禁明文密码，单机切号仅可填非敏感 `login_identifier` 及可选环境变量名 `login_secret_env`）、每角色仅冷启一次且 Stage 间保活不重杀、启动/写前/切号后均做四态防串号核验、全局设备/账号排他锁与 SQLite 持久写日志（`write_once` 后严禁自动重试或切引擎重跑）、产出双角色完整截图证据。
+     - 在 `$app-test-review` 阶段对关联了有效 `scenario.json` 的交易用例，使用 `lint_cases.py --scenario ./scenario/scenario.json` 精准豁免 `multi_device` 拦截。
+   - **探索式属性找 Bug（可选，`explore-fuzz` · Bombadil）**：在常规 PRD 回归之外，如需针对测试包深挖“返回键脏数据、崩溃/ANR、边界乱点死角”等深层缺陷，可用 `local_device.py explore-fuzz`（默认内置基线不变量，或由 AI 按 PRD 编写 `app.spec.ts` LTL 不变量）自动探索并在命中违背后 `--shrink` 导出最小 Maestro `.yaml` 复现脚本与 `explore-manifest.json`。
+   - **数数（ThinkingData）埋点伴随验收（可选，`--tracking-spec`）**：当用户要求测数数埋点或提供飞书表格/多维表格埋点表时，先用 `fetch_feishu_tracking.py` 提取清洗表格并编译校验 `tracking_spec.json`（`validate_tracking_spec.py`），在 `$app-test-review` 传 `lint_cases.py --tracking-spec` 精准放行已绑定用例，再于 `run-suite --tracking-spec ./tracking/tracking_spec.json` 伴随采集 SDK 日志并按 7 维规则确定性判定，结果自动汇入 `manifest.json` 与离线 HTML「数数埋点验收总表」。
    - **并发护栏**：`--serials id1,id2` 分片并发仅限**只读/无状态用例**或**不同测试账号设备**，同账号写数据场景严禁开启。
 5. **阶段五 · 离线报告（`$app-test-report`）**：
    - 直接用 `run-suite` 产出的 `manifest.json`（建议同时传入 `--cases cases.json` 展示优先级与步骤对照表）或 `run-scenario` 产出的 `scenario-manifest.json`（自动识别 `scenario-report-v1` 交易级口径）渲染交付件：

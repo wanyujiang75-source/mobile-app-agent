@@ -61,7 +61,7 @@ UNAUTOMATABLE_AUTO_RULES = [
         "涉及多端/双机协同，未关联通过校验的 scenario.json 时无法单机闭环，请改为 manual 或绑定 run-scenario",
     ),
     ("backend_or_analytics", re.compile(r"埋点|上报事件|事件参数|打点|后端日志|服务端日志|数据库(?:记录|字段|落库)|BI报表", re.IGNORECASE),
-     "涉及埋点上报或后端数据库校验，设备 UI 不可直接观测，建议拆分为 manual"),
+     "涉及埋点上报或后端数据库校验，设备 UI 不可直接观测，建议拆分为 manual 或绑定通过校验的 tracking_spec.json 自动验收"),
     ("pure_visual", re.compile(r"像素级|视觉还原度|色值|字号间距|动效丝滑|过渡自然|审美|肉眼观察"),
      "涉及主观视觉/动效评估，建议划为 manual"),
 ]
@@ -121,6 +121,8 @@ def lint_cases(
     *,
     scenario_bindings: dict[str, set[str]] | None = None,
     scenario_case_ids: set[str] | None = None,
+    single_device_switch_case_ids: set[str] | None = None,
+    tracking_case_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(cases, list):
         raise ValueError("cases.json root must be a JSON array")
@@ -133,6 +135,8 @@ def lint_cases(
         sc_map[cid] = None
     for cid, reqs in (scenario_bindings or {}).items():
         sc_map[cid] = set(reqs)
+    switch_bound_ids: set[str] = set(single_device_switch_case_ids or set())
+    tracking_bound_ids: set[str] = set(tracking_case_ids or set())
 
     findings: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -245,6 +249,8 @@ def lint_cases(
             for rule_name, pattern, msg in UNAUTOMATABLE_AUTO_RULES:
                 if rule_name == "multi_device" and bound_scenario:
                     continue
+                if rule_name == "backend_or_analytics" and cid in tracking_bound_ids:
+                    continue
                 if pattern.search(combined):
                     findings.append({
                         "severity": "high",
@@ -252,7 +258,7 @@ def lint_cases(
                         "case_id": cid,
                         "message": msg,
                     })
-            if DESTRUCTIVE_PATTERNS.search(combined):
+            if DESTRUCTIVE_PATTERNS.search(combined) or (bound_scenario and cid in switch_bound_ids):
                 destructive_auto_indices.append((idx, cid))
         elif mode == "manual":
             if AUTOMATABLE_MANUAL_HINTS.search(combined) and not MANUAL_JUSTIFICATION_HINTS.search(combined):
@@ -458,6 +464,12 @@ def main() -> int:
         type=Path,
         help="Optional validated scenario-v1 JSON path(s); exempts multi_device rule ONLY when case_id & requirement_id match",
     )
+    parser.add_argument(
+        "--tracking-spec",
+        type=Path,
+        default=None,
+        help="Optional validated tracking-spec-v1 JSON path; exempts backend_or_analytics rule ONLY for bound case_ids",
+    )
     parser.add_argument("--strict", action="store_true", help="Exit 1 when any high-severity finding exists")
     args = parser.parse_args()
 
@@ -466,7 +478,8 @@ def main() -> int:
         data = json.loads(raw)
 
         scenario_bindings: dict[str, set[str]] = {}
-        scenario_errors: list[dict[str, Any]] = []
+        single_device_switch_case_ids: set[str] = set()
+        extra_errors: list[dict[str, Any]] = []
         if args.scenarios:
             runner_scripts = Path(__file__).resolve().parents[2] / "app-test-runner" / "scripts"
             if str(runner_scripts) not in sys.path:
@@ -481,18 +494,57 @@ def main() -> int:
                         raise ScenarioContractError(f"multiple scenarios bound to same case_id '{compiled.case_id}'")
                     seen_scenario_cases.add(compiled.case_id)
                     scenario_bindings.setdefault(compiled.case_id, set()).add(compiled.requirement_id)
+                    if compiled.execution_mode == "single_device_switch":
+                        single_device_switch_case_ids.add(compiled.case_id)
                 except ScenarioContractError as exc:
-                    scenario_errors.append({
+                    extra_errors.append({
                         "severity": "high",
                         "code": "invalid_scenario_contract",
                         "case_id": "*",
                         "message": f"关联场景 {sc_path.name} 静态校验失败：{exc}",
                     })
 
-        result = lint_cases(data, args.requirements, profile=args.profile, scenario_bindings=scenario_bindings)
-        if scenario_errors:
-            result["findings"].extend(scenario_errors)
-            result["high_count"] += len(scenario_errors)
+        tracking_case_ids: set[str] = set()
+        if args.tracking_spec:
+            design_scripts = Path(__file__).resolve().parents[2] / "app-test-design" / "scripts"
+            if str(design_scripts) not in sys.path:
+                sys.path.insert(0, str(design_scripts))
+            from validate_tracking_spec import validate_tracking_spec
+
+            try:
+                spec_data = json.loads(args.tracking_spec.read_text(encoding="utf-8"))
+                ok_spec, spec_errs = validate_tracking_spec(spec_data)
+                if not ok_spec:
+                    extra_errors.append({
+                        "severity": "high",
+                        "code": "invalid_tracking_spec",
+                        "case_id": "*",
+                        "message": f"关联埋点规格 {args.tracking_spec.name} 静态校验失败：{'; '.join(spec_errs)}",
+                    })
+                else:
+                    for ev in spec_data.get("events") or []:
+                        for cid in ev.get("case_ids") or []:
+                            if isinstance(cid, str) and cid.strip():
+                                tracking_case_ids.add(cid.strip())
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                extra_errors.append({
+                    "severity": "high",
+                    "code": "invalid_tracking_spec",
+                    "case_id": "*",
+                    "message": f"关联埋点规格 {args.tracking_spec.name} 读取或解析失败：{exc}",
+                })
+
+        result = lint_cases(
+            data,
+            args.requirements,
+            profile=args.profile,
+            scenario_bindings=scenario_bindings,
+            single_device_switch_case_ids=single_device_switch_case_ids,
+            tracking_case_ids=tracking_case_ids,
+        )
+        if extra_errors:
+            result["findings"].extend(extra_errors)
+            result["high_count"] += len(extra_errors)
             result["ok"] = False
             result["fast_pass"] = False
     except (OSError, json.JSONDecodeError, ValueError) as exc:

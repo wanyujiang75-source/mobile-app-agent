@@ -23,6 +23,7 @@ description: Local deterministic mobile QA report generator for Codex. Use when 
 - **执行异常与边界汇总表**在有异常明细或 `error` / `blocked` 用例时显示。可选 `manifest.execution_issues` 每条须有 `id`、`category`、`description`，可加 `judgment`（`system_error` 系统执行异常非产品缺陷 / `needs_review` 执行异常待人工确认 / `product_defect` 判定为真实缺陷）与 `suggestion`。省略 `judgment` 时按工具日志与上下文自动推断，并在表格上方汇总三类计数、同时在对应异常用例卡片打标；若判定为 `product_defect`，应同步在 `manifest.defects` 中登记跟踪。
 - 两表各最多 100 条，每条可附 `case_ids`（最多 50 个）和 `evidence`（最多 20 个文件名或 `{"label":"现场.png","case_id":"TC-001"}`）。点击用例编号展开详情，点击关联证据放大截图；无截图时跳至用例。描述支持反引号标记行内代码。
 - 显式列表（含 `[]`）优先，脱敏后写入 `report.json`；自动汇总仅用于 HTML，不改变统计。可选 `case.summary`（最多 600 字）优先于日志中的 QA 复核及自动提炼的中文摘要。原始日志保留在折叠详情中并脱敏。
+- **数数埋点验收总表（可选 `manifest.tracking_summary`）**：当 `run-suite --tracking-spec` 生成 `tracking_summary`（`schema: tracking-report-v1`）时，`build_report.py` 自动脱敏并保留在 `report.json`，在 HTML 报告「执行异常与边界汇总表」后渲染「数数埋点验收总表」（Layer 2 SDK 上报回执状态条、可选 Layer 3 平台入库对账状态条、4 格 KPI、逐点位 7 维异常明细、关联用例锚点跳转、折叠脱敏原始事件 JSON）；若有任一点位、Layer 2 上报回执或 Layer 3 平台对账失败/采集不可用，顶栏结论与验收判断会自动降级告警，绝不误判为「验收通过」。
 
 ## 生成命令
 
@@ -32,6 +33,9 @@ python3 <本技能目录>/scripts/build_report.py manifest.json --cases cases.js
 
 # 跨端双机交易报告（run-scenario 产出的 scenario-manifest.json，自动识别 scenario-report-v1）
 python3 <本技能目录>/scripts/build_report.py ./artifacts/scenario-01/scenario-manifest.json --output-dir ./qa-report
+
+# 属性探索测试报告（explore-fuzz 产出的 explore-manifest.json，自动识别 explore-report-v1）
+python3 <本技能目录>/scripts/build_report.py ./artifacts/explore-01/explore-manifest.json --output-dir ./qa-report
 ```
 
 - `--cases cases.json`（可选，推荐）：自动为 HTML 报告补齐每条用例的 `P0–P3` 优先级标签、P0 筛选按钮与「确认版步骤与预期」双列对照表。

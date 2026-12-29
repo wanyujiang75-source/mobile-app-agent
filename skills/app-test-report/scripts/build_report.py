@@ -74,6 +74,7 @@ BINDINGS = (
 )
 OPTIONAL_MANIFEST_UI_FIELDS = {
     "title", "device_info", "generated_at", "summary_notes", "scope_notes", "defects", "execution_issues",
+    "tracking_summary",
 }
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -402,6 +403,100 @@ def _validate_executive_rows(rows, key):
     return cleaned
 
 
+SENSITIVE_KEY_RE = re.compile(r"^(?:authorization|(?:api|access)[ _-]?key|token|password|secret)$", re.IGNORECASE)
+
+
+def _scrub_json_value(value, depth=0):
+    if depth > 8:
+        return "[truncated]"
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, list):
+        return [_scrub_json_value(item, depth + 1) for item in value[:50]]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in list(value.items())[:80]:
+            ks = str(k)
+            if SENSITIVE_KEY_RE.search(ks):
+                out[ks] = "[redacted]"
+            else:
+                out[ks] = _scrub_json_value(v, depth + 1)
+        return out
+    return value
+
+
+def _validate_tracking_summary(raw):
+    if not isinstance(raw, dict):
+        raise ContractError("manifest.tracking_summary must be an object")
+    if raw.get("schema") != "tracking-report-v1":
+        raise ContractError("manifest.tracking_summary.schema must be 'tracking-report-v1'")
+    cap_status = raw.get("capture_status")
+    if cap_status not in {"ok", "unavailable", "partial"}:
+        raise ContractError("manifest.tracking_summary.capture_status must be ok/unavailable/partial")
+    metrics = raw.get("metrics")
+    if not isinstance(metrics, dict):
+        raise ContractError("manifest.tracking_summary.metrics must be an object")
+    events = raw.get("events")
+    if not isinstance(events, list):
+        raise ContractError("manifest.tracking_summary.events must be a list")
+    cleaned_events = []
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, dict) or not isinstance(ev.get("id"), str) or not ev["id"].strip():
+            raise ContractError(f"manifest.tracking_summary.events[{idx}] must be an object with non-empty id")
+        status = ev.get("status")
+        if status not in {"passed", "failed", "unavailable"}:
+            raise ContractError(f"manifest.tracking_summary.events[{idx}].status is invalid")
+        issues = ev.get("issues") if isinstance(ev.get("issues"), list) else []
+        cleaned_issues = [
+            {
+                "code": str(item.get("code") or ""),
+                "property": scrub(str(item.get("property") or "")),
+                "message": scrub(str(item.get("message") or "")),
+            }
+            for item in issues
+            if isinstance(item, dict)
+        ]
+        samples = ev.get("samples") if isinstance(ev.get("samples"), list) else []
+        cleaned_events.append({
+            "id": ev["id"].strip(),
+            "event_name": scrub(str(ev.get("event_name") or "")),
+            "event_type": str(ev.get("event_type") or "track"),
+            "case_ids": [str(c) for c in (ev.get("case_ids") or []) if isinstance(c, str) and c.strip()],
+            "trigger_description": scrub(str(ev.get("trigger_description") or "")),
+            "status": status,
+            "expected_count": str(ev.get("expected_count") or ""),
+            "actual_count": int(ev.get("actual_count") or 0),
+            "issues": cleaned_issues,
+            "samples": [_scrub_json_value(s) for s in samples[:3]],
+        })
+    cleaned_summary = {
+        "schema": "tracking-report-v1",
+        "capture_status": cap_status,
+        "capture_note": scrub(str(raw.get("capture_note") or "")),
+        "spec_source": scrub(str(raw.get("spec_source") or "")),
+        "spec_version": scrub(str(raw.get("spec_version") or "")),
+        "metrics": {
+            "total_events": int(metrics.get("total_events") or len(cleaned_events)),
+            "passed": int(metrics.get("passed") or 0),
+            "failed": int(metrics.get("failed") or 0),
+            "unavailable": int(metrics.get("unavailable") or 0),
+            "missing_events": int(metrics.get("missing_events") or 0),
+            "over_fired_events": int(metrics.get("over_fired_events") or 0),
+            "property_errors": int(metrics.get("property_errors") or 0),
+            "raw_captured_count": int(metrics.get("raw_captured_count") or 0),
+            "upload_status": str(metrics.get("upload_status") or "not_observed"),
+            "upload_failed": int(metrics.get("upload_failed") or 0),
+            "platform_failed": int(metrics.get("platform_failed") or 0),
+        },
+        "events": cleaned_events,
+    }
+    if isinstance(raw.get("upload_verification"), dict):
+        cleaned_summary["upload_verification"] = _scrub_json_value(raw["upload_verification"])
+    if isinstance(raw.get("platform_reconciliation"), dict):
+        cleaned_summary["platform_reconciliation"] = _scrub_json_value(raw["platform_reconciliation"])
+    return cleaned_summary
+
+
 def _validate_optional_manifest_ui(manifest):
     ui = {}
     for key, max_len in (("title", 180), ("device_info", 220), ("generated_at", 64)):
@@ -432,6 +527,8 @@ def _validate_optional_manifest_ui(manifest):
     for key in ("defects", "execution_issues"):
         if key in manifest:
             ui[key] = _validate_executive_rows(manifest[key], key)
+    if "tracking_summary" in manifest:
+        ui["tracking_summary"] = _validate_tracking_summary(manifest["tracking_summary"])
     return ui
 
 
@@ -763,6 +860,55 @@ def _build_auto_verdict_notes(report):
             "body": "；".join(meta_warnings[:5]),
         })
 
+    ts = report.get("tracking_summary")
+    if isinstance(ts, dict):
+        tm = ts.get("metrics") or {}
+        if ts.get("capture_status") != "ok":
+            notes.append({
+                "level": "warn",
+                "title": "数数埋点日志采集不可用（未计为通过）",
+                "body": ts.get("capture_note") or "当前平台或设备未启用 ThinkingData SDK 日志采集，请切到 Debug/测试包或检查采集工具后复测。",
+            })
+        elif tm.get("failed", 0) > 0:
+            notes.append({
+                "level": "bad",
+                "title": f"数数埋点校验未通过：{tm.get('failed', 0)}/{tm.get('total_events', 0)} 个点位异常",
+                "body": (
+                    f"漏报 {tm.get('missing_events', 0)} 项 · 多报 {tm.get('over_fired_events', 0)} 项 · "
+                    f"属性/类型/身份异常 {tm.get('property_errors', 0)} 项（共捕获原始事件 {tm.get('raw_captured_count', 0)} 条）。详见下方「数数埋点验收总表」。"
+                ),
+            })
+        elif tm.get("total_events", 0) > 0:
+            notes.append({
+                "level": "ok",
+                "title": f"数数埋点 7 维验收全部通过（{tm.get('passed', 0)}/{tm.get('total_events', 0)}）",
+                "body": f"共捕获 {tm.get('raw_captured_count', 0)} 条原始 ThinkingData 事件，覆盖触发次数、顺序、必填属性、严格类型、值域及身份标识检查。",
+            })
+        uv = ts.get("upload_verification")
+        if isinstance(uv, dict):
+            uv_st = uv.get("status")
+            if uv_st == "failed":
+                err_txt = "；".join(i.get("message", "") for i in (uv.get("issues") or [])[:4])
+                notes.append({
+                    "level": "bad",
+                    "title": "数数 SDK 上报回执异常（Layer 2 未通过）",
+                    "body": err_txt or "上报回执未通过校验，详见下方「数数埋点验收总表」。",
+                })
+            elif uv_st == "verified":
+                urls = ", ".join(uv.get("post_urls") or []) or "数数上报接口"
+                notes.append({
+                    "level": "ok",
+                    "title": "数数 SDK 上报回执校验通过（Layer 2）",
+                    "body": f"已确认上报至 {urls}，HTTP 200 & Response.code=0，Flush {uv.get('flush_count', 0)} 次，队列余量 left={uv.get('last_queue_left')}。",
+                })
+        pr = ts.get("platform_reconciliation")
+        if isinstance(pr, dict) and pr.get("status") in {"verified", "failed", "unavailable"}:
+            notes.append({
+                "level": "ok" if pr["status"] == "verified" else ("bad" if pr["status"] == "failed" else "warn"),
+                "title": f"数数平台入库对账（Layer 3）：{pr['status']}",
+                "body": str(pr.get("note") or ""),
+            })
+
     if not notes:
         notes.append({
             "level": "warn",
@@ -784,9 +930,18 @@ def _header_verdict(report):
     unselected = report.get("_unselected_ids") or []
     manual_unpassed = sum(1 for c in cases if c["mode"] == "manual" and c["status"] != "passed")
 
+    ts = report.get("tracking_summary")
+    tm_hdr = (ts.get("metrics") or {}) if isinstance(ts, dict) else {}
+    tracking_failed = isinstance(ts, dict) and (
+        tm_hdr.get("failed", 0) > 0
+        or tm_hdr.get("upload_failed", 0) > 0
+        or tm_hdr.get("platform_failed", 0) > 0
+    )
+    tracking_unavailable = isinstance(ts, dict) and ts.get("capture_status") != "ok"
+
     if metrics["confirmed_defects"] > 0:
         return "发现缺陷", "badge-bad"
-    if failed_count > 0:
+    if failed_count > 0 or tracking_failed:
         return "存在未通过项（待复核）", "badge-bad"
     if any(c.get("needs_diagnosis") for c in cases):
         return "待诊断 · 暂缓全量验收", "badge-warn"
@@ -797,6 +952,7 @@ def _header_verdict(report):
         or not report["complete"]
         or metrics["missing_evidence_cases"] > 0
         or unselected
+        or tracking_unavailable
     ):
         return "暂缓全量验收", "badge-warn"
     if metrics["automatic"] == 0:
@@ -967,6 +1123,137 @@ def _render_executive_tables(report, resolved_issues=None):
             )
         sections.append(f'<section class="box"><h2>{title}</h2>{body}</section>')
     return "".join(sections)
+
+
+def _render_tracking_table(report):
+    ts = report.get("tracking_summary")
+    if not isinstance(ts, dict):
+        return ""
+    tm = ts.get("metrics") or {}
+    events = ts.get("events") or []
+    case_ids = {case["id"] for case in report["cases"]}
+
+    def case_pill(cid):
+        text = escape(cid)
+        if cid in case_ids:
+            return f'<a class="pill case-link" href="#case-{text}">{text}</a>'
+        return f'<span class="pill case-link">{text}</span>'
+
+    banner = ""
+    if ts.get("capture_status") != "ok":
+        banner = (
+            '<div class="note"><b>采集状态：不可用（未计为通过）</b>'
+            f'{escape(ts.get("capture_note") or "当前未捕获到 ThinkingData 日志流")}</div>'
+        )
+    uv = ts.get("upload_verification")
+    if isinstance(uv, dict):
+        uv_st = uv.get("status", "not_observed")
+        uv_urls = "、".join(uv.get("post_urls") or []) or "未捕获"
+        uv_sufs = "、".join(uv.get("app_id_suffixes") or []) or "—"
+        uv_http = ", ".join(str(x) for x in (uv.get("http_codes") or [])) or "—"
+        uv_resp = ", ".join(str(x) for x in (uv.get("response_codes") or [])) or "—"
+        uv_left = "—" if uv.get("last_queue_left") is None else str(uv.get("last_queue_left"))
+        if uv_st == "verified":
+            banner += (
+                f'<div class="note ok"><b>Layer 2 · SDK 上报回执已验证</b>'
+                f'目标地址：{escape(uv_urls)} · AppID 尾号：{escape(uv_sufs)} · '
+                f'HTTP：{escape(uv_http)} · Response.code：{escape(uv_resp)} · '
+                f'Flush {int(uv.get("flush_count") or 0)} 次（队列余量 left={escape(uv_left)}）</div>'
+            )
+        elif uv_st == "failed":
+            err_msg = "；".join(i.get("message", "") for i in (uv.get("issues") or [])) or "上报校验失败"
+            banner += (
+                f'<div class="note bad"><b>Layer 2 · SDK 上报回执异常</b>'
+                f'{escape(err_msg)}（URL：{escape(uv_urls)} · HTTP：{escape(uv_http)} · code：{escape(uv_resp)}）</div>'
+            )
+        elif uv_st == "not_observed":
+            banner += (
+                '<div class="note"><b>Layer 2 · 未观察到 Flush 回执</b>'
+                f'已捕获入队日志（AppID 尾号：{escape(uv_sufs)}），但本次窗口内未观察到 HTTP /sync 上报回执。</div>'
+            )
+    pr = ts.get("platform_reconciliation")
+    if isinstance(pr, dict) and pr.get("status") in {"verified", "failed", "unavailable"}:
+        pr_cls = "ok" if pr["status"] == "verified" else ("bad" if pr["status"] == "failed" else "")
+        banner += (
+            f'<div class="note {pr_cls}"><b>Layer 3 · 数数平台入库对账（{escape(pr["status"])}）</b>'
+            f'{escape(str(pr.get("note") or ""))}</div>'
+        )
+    meta_line = ""
+    meta_parts = []
+    if ts.get("spec_version"):
+        meta_parts.append(f"规格版本：{ts['spec_version']}")
+    if ts.get("spec_source"):
+        meta_parts.append(f"来源：{ts['spec_source']}")
+    meta_parts.append(f"捕获原始事件：{tm.get('raw_captured_count', 0)} 条")
+    if meta_parts:
+        meta_line = f'<p class="muted" style="margin-bottom:10px">{escape(" · ".join(meta_parts))}</p>'
+
+    miss_over = tm.get("missing_events", 0) + tm.get("over_fired_events", 0)
+    prop_err = tm.get("property_errors", 0)
+    kpi_html = (
+        '<div class="stats" style="margin:10px 0 14px">'
+        f'<div class="tile"><span>验收点位总数</span><b>{tm.get("total_events", len(events))}</b></div>'
+        f'<div class="tile ok"><span>7 维通过</span><b>{tm.get("passed", 0)}</b></div>'
+        f'<div class="tile {"bad" if miss_over else ""}"><span>漏报 / 多报</span><b>{tm.get("missing_events", 0)} / {tm.get("over_fired_events", 0)}</b></div>'
+        f'<div class="tile {"bad" if prop_err else ""}"><span>属性 / 类型 / 身份异常</span><b>{prop_err}</b></div>'
+        '</div>'
+    )
+
+    rows_html = []
+    for ev in events:
+        st = ev.get("status", "failed")
+        st_label, st_cls = {
+            "passed": ("通过", "passed"),
+            "failed": ("未通过", "failed"),
+            "unavailable": ("采集不可用", "blocked"),
+        }.get(st, (st, "muted-tag"))
+        links = " ".join(case_pill(c) for c in (ev.get("case_ids") or [])) or "—"
+        count_cell = f"<b>{ev.get('actual_count', 0)}</b> / {escape(str(ev.get('expected_count') or '—'))}"
+        detail_parts = []
+        if ev.get("trigger_description"):
+            detail_parts.append(f'<small style="margin-top:0">触发场景：{escape(ev["trigger_description"])}</small>')
+        issues = ev.get("issues") or []
+        if issues:
+            bullets = "".join(
+                f'<li><code class="inline-code">{escape(i.get("code", ""))}</code> '
+                f'{escape(i.get("message", ""))}</li>'
+                for i in issues
+            )
+            detail_parts.append(f'<ul style="margin:6px 0 6px 18px;padding:0">{bullets}</ul>')
+        elif st == "passed":
+            detail_parts.append('<span class="muted">7 维检查全部通过（次数/顺序/必填/类型/枚举/身份）</span>')
+        samples = ev.get("samples") or []
+        if samples:
+            sample_json = json.dumps(samples, ensure_ascii=False, indent=2)
+            detail_parts.append(
+                f'<details><summary>查看脱敏原始 JSON（{len(samples)} 条样本）</summary>'
+                f'<pre>{escape(sample_json)}</pre></details>'
+            )
+        ev_label = escape(ev.get("event_name") or "")
+        if ev.get("event_type") and ev["event_type"] != "track":
+            ev_label += f' <small>({escape(ev["event_type"])})</small>'
+        rows_html.append(
+            "<tr>"
+            f'<td><span class="key">{escape(ev["id"])}</span></td>'
+            f'<td><span class="tag {st_cls}">{escape(st_label)}</span></td>'
+            f'<td><code class="inline-code">{ev_label}</code></td>'
+            f"<td>{links}</td>"
+            f"<td>{count_cell}</td>"
+            f'<td>{"".join(detail_parts)}</td>'
+            "</tr>"
+        )
+
+    table_html = (
+        '<div class="scroll"><table class="executive">'
+        '<thead><tr>'
+        '<th scope="col">点位编号</th><th scope="col">状态</th><th scope="col">事件名</th>'
+        '<th scope="col">关联用例</th><th scope="col">实测 / 期望</th><th scope="col">7 维异常说明与样本</th>'
+        '</tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody></table></div>'
+        if rows_html
+        else '<p class="muted">埋点规格中未定义事件规则。</p>'
+    )
+    return f'<section class="box"><h2>数数埋点验收总表</h2>{meta_line}{banner}{kpi_html}{table_html}</section>'
 
 
 def render_case(case, *, compress_images=True, issue_judgment=None):
@@ -1380,6 +1667,7 @@ def render_html(report, *, compress_images=True):
         f'待确认缺陷 {metrics["pending_defects"]} 项 · {completion}</p>'
         f'<div class="box"><h2>验收判断</h2>{notes_html}</div>'
         f"{_render_executive_tables(report, resolved_issues=resolved_issues)}"
+        f"{_render_tracking_table(report)}"
         f"<h2>逐项结果</h2>"
         f'<div class="filters">{"".join(filter_buttons)}'
         f'<input id="q" type="search" placeholder="搜索用例编号、标题或日志关键词…">'
@@ -1401,6 +1689,8 @@ def render_html(report, *, compress_images=True):
 
 SCENARIO_REPORT_SCHEMA = "scenario-report-v1"
 ALLOWED_SCENARIO_TYPES = {"peer_trade"}
+ALLOWED_SCENARIO_EXECUTION_MODES = {"multi_device", "single_device_switch"}
+ALLOWED_SCENARIO_EFFECTS = {"observe", "navigate", "write_once", "switch_account"}
 SCENARIO_STATUSES = {"passed", "failed", "error", "unknown", "blocked"}
 SCENARIO_STAGE_STATUSES = {"passed", "failed", "error", "unknown", "blocked", "not_attempted"}
 SCENARIO_COMMIT_STATUSES = {"not_applicable", "not_attempted", "PREPARED", "SUBMITTING", "CONFIRMED", "REJECTED", "UNKNOWN"}
@@ -1432,6 +1722,11 @@ def build_scenario_report(manifest):
     scenario_type = str(manifest.get("scenario_type") or "").strip().lower()
     if scenario_type not in ALLOWED_SCENARIO_TYPES:
         raise ContractError(f"scenario manifest.scenario_type must be one of {sorted(ALLOWED_SCENARIO_TYPES)}")
+    execution_mode = str(manifest.get("execution_mode") or "multi_device").strip().lower()
+    if execution_mode not in ALLOWED_SCENARIO_EXECUTION_MODES:
+        raise ContractError(
+            f"scenario manifest.execution_mode must be one of {sorted(ALLOWED_SCENARIO_EXECUTION_MODES)}"
+        )
 
     roles = manifest.get("roles")
     if not isinstance(roles, dict) or len(roles) != 2:
@@ -1445,8 +1740,14 @@ def build_scenario_report(manifest):
             if not isinstance(rinfo.get(rfield), str) or not rinfo[rfield].strip():
                 raise ContractError(f"scenario manifest.roles.{rname}.{rfield} is required")
         dev_key = (rinfo["platform"].strip().lower(), rinfo["serial"].strip())
-        if dev_key in seen_role_devices:
-            raise ContractError(f"scenario manifest.roles.{rname} shares device '{dev_key[1]}' with another role")
+        if execution_mode == "multi_device":
+            if dev_key in seen_role_devices:
+                raise ContractError(f"scenario manifest.roles.{rname} shares device '{dev_key[1]}' with another role")
+        else:
+            if seen_role_devices and dev_key not in seen_role_devices:
+                raise ContractError(
+                    f"scenario manifest.roles.{rname} must share the same device in single_device_switch mode"
+                )
         seen_role_devices.add(dev_key)
         acct_key = rinfo["account_id"].strip()
         if acct_key in seen_role_accounts:
@@ -1471,8 +1772,8 @@ def build_scenario_report(manifest):
         if not identifier(sid) or sid in seen_stage_ids or role not in roles:
             raise ContractError(f"stages[{idx}] has invalid/duplicate id or unknown role")
         seen_stage_ids.add(sid)
-        if effect not in {"observe", "write_once"}:
-            raise ContractError(f"stages[{idx}].effect must be observe or write_once")
+        if effect not in ALLOWED_SCENARIO_EFFECTS:
+            raise ContractError(f"stages[{idx}].effect must be one of {sorted(ALLOWED_SCENARIO_EFFECTS)}")
         if status not in SCENARIO_STAGE_STATUSES:
             raise ContractError(f"stages[{idx}].status is invalid")
         if commit_status not in SCENARIO_COMMIT_STATUSES:
@@ -1617,6 +1918,7 @@ def build_scenario_report(manifest):
         "project_id": manifest["project_id"],
         "requirement_id": manifest["requirement_id"],
         "scenario_id": manifest["scenario_id"],
+        "execution_mode": execution_mode,
         "case_id": manifest["case_id"],
         "title": title,
         "environment": manifest["environment"],
@@ -1699,9 +2001,24 @@ def render_scenario_html(report, *, compress_images=True):
             f"{img_html}{excerpt_html}</div>"
         )
     stop_html = f"<p><strong>终止原因</strong>：{escape(report['stop_reason'])}</p>" if report["stop_reason"] else ""
+    mode_label = (
+        "单机切号交易模式（single_device_switch）"
+        if report.get("execution_mode") == "single_device_switch"
+        else "跨端双机交易模式（multi_device）"
+    )
+    heading_title = (
+        "单机切号交易测试报告（scenario-report-v1）"
+        if report.get("execution_mode") == "single_device_switch"
+        else "跨端交易测试报告（scenario-report-v1）"
+    )
+    ev_heading = (
+        f"双角色分时现场证据（切换间隔 {report['evidence']['capture_skew_ms']} ms）"
+        if report.get("execution_mode") == "single_device_switch"
+        else f"双端现场证据（采集时间差 {report['evidence']['capture_skew_ms']} ms）"
+    )
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1"><title>跨端交易测试报告</title>'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(heading_title)}</title>'
         "<style>body{margin:2rem auto;padding:0 1rem;max-width:72rem;font:1rem/1.5 system-ui;color:#202d35}"
         "article{border-top:1px solid #d6dee2;padding:1rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}"
         ".ev-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(20rem,1fr));gap:1rem}"
@@ -1709,15 +2026,150 @@ def render_scenario_html(report, *, compress_images=True):
         "img{max-width:100%;max-height:28rem;cursor:zoom-in}dt{font-weight:650}dd{overflow-wrap:anywhere}"
         ".badge{display:inline-block;padding:.1rem .55rem;border-radius:.4rem}"
         ".confirmed{background:#fee4e2;color:#8b2020}.pending{background:#fef0c7;color:#6e4400}"
-        "summary{cursor:pointer}</style></head><body><main><h1>跨端交易测试报告（scenario-report-v1）</h1>"
-        f"<p><strong>{escape(report['scenario_id'])} · {escape(report['title'])}</strong></p>"
+        "summary{cursor:pointer}</style></head><body><main>"
+        f"<h1>{escape(heading_title)}</h1>"
+        f"<p><strong>{escape(report['scenario_id'])} · {escape(report['title'])}</strong> · <code>{escape(mode_label)}</code></p>"
         f"<p>{completion} · 交易状态 <strong>{escape(report['run_status'])}</strong> · 交易通过率 {percent} "
         f"· 阶段 {metrics['stages_passed']}/{metrics['stages_total']} 通过 · 未执行 {metrics['stages_not_attempted']} "
         f"· 未决写入 {metrics['unresolved_writes']}</p>"
         f"{badge}{stop_html}"
         f"<h2>参与角色与设备</h2><ul>{roles_html}</ul>"
-        f"<h2>双端现场证据（采集时间差 {report['evidence']['capture_skew_ms']} ms）</h2><div class='ev-grid'>{''.join(ev_cards)}</div>"
+        f"<h2>{escape(ev_heading)}</h2><div class='ev-grid'>{''.join(ev_cards)}</div>"
         f"<h2>阶段时间线</h2>{stages_html}</main></body></html>\n"
+    )
+
+
+EXPLORE_REPORT_SCHEMA = "explore-report-v1"
+EXPLORE_STATUSES = {"passed", "failed", "error"}
+
+
+def build_explore_report(manifest):
+    """Validate and summarize an `explore-report-v1` Bombadil exploration manifest."""
+    if not isinstance(manifest, dict) or manifest.get("schema") != EXPLORE_REPORT_SCHEMA:
+        raise ContractError(f"explore manifest.schema must be '{EXPLORE_REPORT_SCHEMA}'")
+    for key in ("explore_run_id", "platform", "serial", "app_id"):
+        if not identifier(manifest.get(key)):
+            raise ContractError(f"explore manifest.{key} has an invalid value")
+    run_status = str(manifest.get("run_status") or "")
+    if run_status not in EXPLORE_STATUSES:
+        raise ContractError(f"explore manifest.run_status is invalid: {run_status!r}")
+    metrics = manifest.get("metrics") or {}
+    if not isinstance(metrics, dict):
+        raise ContractError("explore manifest.metrics must be an object")
+    raw_violations = manifest.get("violations") or []
+    if not isinstance(raw_violations, list):
+        raise ContractError("explore manifest.violations must be a list")
+
+    cleaned_violations = []
+    for idx, v in enumerate(raw_violations):
+        if not isinstance(v, dict):
+            raise ContractError(f"explore manifest.violations[{idx}] must be an object")
+        shot = str(v.get("screenshot") or "")
+        mime = str(v.get("screenshot_mime") or "")
+        if shot and mime == "image/png":
+            png_details(shot, f"violations[{idx}].screenshot")
+        cleaned_violations.append({
+            "property": str(v.get("property") or f"property_{idx + 1}"),
+            "step_index": int(v.get("step_index") or 0),
+            "summary": scrub(str(v.get("summary") or ""))[:1000],
+            "actions": v.get("actions") if isinstance(v.get("actions"), list) else [],
+            "original_steps": int(v.get("original_steps") or len(v.get("actions") or [])),
+            "shrunk_steps": int(v.get("shrunk_steps") or len(v.get("actions") or [])),
+            "foreground_app": str(v.get("foreground_app") or ""),
+            "error_hints": [scrub(str(x))[:300] for x in (v.get("error_hints") or [])],
+            "crashes": v.get("crashes") if isinstance(v.get("crashes"), list) else [],
+            "repro_yaml_path": str(v.get("repro_yaml_path") or ""),
+            "repro_yaml": scrub(str(v.get("repro_yaml") or ""))[:20000],
+            "screenshot": shot,
+            "screenshot_mime": mime or ("image/png" if shot else ""),
+        })
+
+    return {
+        "schema": EXPLORE_REPORT_SCHEMA,
+        "explore_run_id": manifest["explore_run_id"],
+        "platform": manifest["platform"],
+        "serial": manifest["serial"],
+        "app_id": manifest["app_id"],
+        "spec_path": str(manifest.get("spec_path") or ""),
+        "mode": str(manifest.get("mode") or "test"),
+        "duration": str(manifest.get("duration") or ""),
+        "elapsed_ms": int(manifest.get("elapsed_ms") or 0),
+        "run_status": run_status,
+        "shrunk_trace_path": str(manifest.get("shrunk_trace_path") or ""),
+        "metrics": {
+            "steps_executed": int(metrics.get("steps_executed") or 0),
+            "states_recorded": int(metrics.get("states_recorded") or 0),
+            "unique_screens": int(metrics.get("unique_screens") or 0),
+            "violations_count": len(cleaned_violations),
+            "crashes_count": int(metrics.get("crashes_count") or 0),
+            "tracking_events_count": int(metrics.get("tracking_events_count") or 0),
+        },
+        "violations": cleaned_violations,
+        "crashes": manifest.get("crashes") if isinstance(manifest.get("crashes"), list) else [],
+        "log_excerpt": scrub(str(manifest.get("log_excerpt") or ""))[:MAX_LOG_BYTES],
+    }
+
+
+def render_explore_html(report, *, compress_images=True):
+    m = report["metrics"]
+    badge_cls = "badge-ok" if report["run_status"] == "passed" else ("badge-bad" if report["run_status"] == "failed" else "badge-warn")
+    badge_txt = "探索通过 · 未违背不变量" if report["run_status"] == "passed" else (
+        f"发现 {m['violations_count']} 项不变量违背" if report["run_status"] == "failed" else "探索运行异常"
+    )
+    cards = []
+    for idx, v in enumerate(report["violations"], start=1):
+        img_html = ""
+        if v["screenshot"]:
+            if v["screenshot_mime"] == "image/png" and compress_images:
+                mime, enc = _compress_png_for_html(v["screenshot"])
+            else:
+                mime, enc = v["screenshot_mime"] or "image/png", v["screenshot"]
+            img_html = f'<div class="gallery"><figure><img src="data:{escape(mime)};base64,{escape(enc, quote=True)}" alt="违背现场截图"><figcaption>步骤 #{v["step_index"]} 现场截图</figcaption></figure></div>'
+        shrink_note = (
+            f"（已由 {v['original_steps']} 步缩减至 {v['shrunk_steps']} 步）"
+            if v["original_steps"] > v["shrunk_steps"] else f"（共 {len(v['actions'])} 步）"
+        )
+        steps_li = "".join(
+            f"<li><code>{escape(json.dumps(act, ensure_ascii=False))}</code></li>"
+            for act in v["actions"]
+        )
+        yaml_block = (
+            f"<details><summary>自动导出的 Maestro 复现脚本（{escape(Path(v['repro_yaml_path']).name if v['repro_yaml_path'] else 'repro.yaml')}）</summary>"
+            f"<pre>{escape(v['repro_yaml'])}</pre></details>"
+            if v["repro_yaml"] else ""
+        )
+        cards.append(
+            f'<div class="box"><div class="line"><h3>EXPL-{idx:02d} · {escape(v["property"])}</h3>'
+            f'<span class="badge badge-bad">不变量违背</span></div>'
+            f'<p>{escape(v["summary"])} {escape(shrink_note)}</p>'
+            f"{img_html}"
+            f"<details open><summary>复现动作序列</summary><ol>{steps_li}</ol></details>"
+            f"{yaml_block}</div>"
+        )
+    if not cards:
+        cards.append('<div class="box"><p class="muted">本次探索未发现违背不变量的缺陷或崩溃。</p></div>')
+    log_html = (
+        f'<div class="box"><details><summary>Bombadil 运行日志</summary><pre>{escape(report["log_excerpt"])}</pre></details></div>'
+        if report["log_excerpt"] else ""
+    )
+    return (
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<title>移动端属性探索测试报告 · {escape(report["app_id"])}</title>'
+        f'<style>{REPORT_CSS}</style></head><body><main>'
+        f'<header><div class="line"><span class="eyebrow">Bombadil External · explore-report-v1</span>'
+        f'<span class="badge {badge_cls}">{escape(badge_txt)}</span></div>'
+        f'<h1>移动端属性探索测试报告</h1>'
+        f'<p>应用 <code>{escape(report["app_id"])}</code> · 设备 {escape(report["platform"])}:{escape(report["serial"])} · 模式 {escape(report["mode"])}（限时 {escape(report["duration"])}）</p></header>'
+        f'<div class="stats">'
+        f'<div class="tile"><span>探索步数</span><b>{m["steps_executed"]}</b></div>'
+        f'<div class="tile"><span>发现页面指纹</span><b>{m["unique_screens"]}</b></div>'
+        f'<div class="tile {"bad" if m["violations_count"] else "ok"}"><span>违背不变量</span><b>{m["violations_count"]}</b></div>'
+        f'<div class="tile {"bad" if m["crashes_count"] else ""}"><span>崩溃 / ANR</span><b>{m["crashes_count"]}</b></div>'
+        f'</div>'
+        f'<h2>探索发现明细</h2>{"".join(cards)}{log_html}</main>'
+        f'<dialog aria-label="点击关闭"><img alt="真机截图放大"></dialog>'
+        f'<script>{REPORT_JS}</script></body></html>\n'
     )
 
 
@@ -1755,7 +2207,20 @@ def main():
         if len(raw) > MAX_MANIFEST_BYTES:
             raise ContractError(f"manifest exceeds {MAX_MANIFEST_BYTES // (1024 * 1024)} MiB")
         manifest_obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
-        if isinstance(manifest_obj, dict) and manifest_obj.get("schema") == SCENARIO_REPORT_SCHEMA:
+        if isinstance(manifest_obj, dict) and manifest_obj.get("schema") == EXPLORE_REPORT_SCHEMA:
+            report = build_explore_report(manifest_obj)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            stripped_viols = [
+                {k: v for k, v in item.items() if k != "screenshot"}
+                for item in report["violations"]
+            ]
+            payload = {**report, "violations": stripped_viols}
+            atomic_write(
+                output_dir / "report.html",
+                render_explore_html(report, compress_images=not args.no_compress_images),
+            )
+            atomic_write(output_dir / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        elif isinstance(manifest_obj, dict) and manifest_obj.get("schema") == SCENARIO_REPORT_SCHEMA:
             report = build_scenario_report(manifest_obj)
             output_dir.mkdir(parents=True, exist_ok=True)
             stripped_roles = {
@@ -1793,7 +2258,7 @@ def main():
     print(json.dumps({
         "ok": True,
         "artifacts": ["report.html", "report.json"],
-        "run_id": report.get("run_id") or report.get("scenario_run_id", ""),
+        "run_id": report.get("run_id") or report.get("scenario_run_id") or report.get("explore_run_id", ""),
     }))
     return 0
 

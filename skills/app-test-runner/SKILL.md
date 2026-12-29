@@ -53,27 +53,50 @@ python3 "$RUNNER" run-flow --engine auto --platform android --serial "$SERIAL" \
   - **`.ad`（可选兼容）**：必须有 `agent-device` + `@agent-device/replay`，不自动回退。
 - **强制引擎**：显式传 `--engine agent-device` 可在 Android/iOS 均强制走 `agent-device`（不自动回退）；传 `--engine legacy` 强制走 Maestro / WDA。查看 `run-suite` 的 `engines_used` 或 `run-flow` 的 `result.engine` 确认实际路径。
 - **并发护栏**：仅对只读/无状态用例或不同账号的多台设备可传 `--serials id1,id2`；同账号写数据场景严禁并发分片。
+- **Android 驱动**：`run-flow` 和 `run-suite` 每次调用 Maestro 都传 `--no-reinstall-driver`，包括首次安装、重试和复现。Maestro 升级后若驱动持续报错，可显式传 `--reinstall-driver`，在每台设备首次执行 Maestro 前按顺序卸载已安装的 `dev.mobile.maestro.test` 和 `dev.mobile.maestro`，仅执行一次。卸载影响设备上的所有 Android 用户并清除驱动数据。仅运行 `.ad` 的分片不会刷新驱动。
+- **数数（ThinkingData）埋点伴随验收（`--tracking-spec`）**：在 `run-flow` 或 `run-suite` 传入 `--tracking-spec ./tracking/tracking_spec.json` 后，执行器会在每条用例窗口**实时流式**采集设备端 ThinkingData SDK 日志（Android 实时 `adb logcat -T 1` 捕获 `ThinkingAnalytics.DataHandle` / `HttpService` 防冷启日志冲刷；iOS `idevicesyslog`/`pymobiledevice3` 可用时实时采集，不可用时诚实标 `capture_status: unavailable` 绝不伪造通过），套件末尾自动触发一次切后台 Flush 并核验 **Layer 2 上报回执**（`post url`、AppID 尾号、`HTTP 200`、`Response.code == 0`、`Events flushed [left = 0]`）；如配置 `--ta-query-url` + `--ta-project-token`（或环境变量 `TA_QUERY_URL`/`TA_PROJECT_TOKEN`），还可进一步执行 **Layer 3 数数 OpenAPI 按 `#uuid` 入库对账**。结果落盘 `tracking_events.jsonl` 与 `tracking_summary.json`，并写入 `manifest.json` 的 `tracking_summary`；也可用 `scripts/tracking_verifier.py verify --spec <spec> --events <jsonl_or_log>` 离线复核。
 
-## 3.5 跨端双机多账号有状态交易协同（`run-scenario`）
+## 3.5 跨端双机 / 单机切号多账号有状态交易协同（`run-scenario`）
 
-当测试场景需要**两台设备、两个不同账号共同完成一笔有状态联动**（如 A 手机发起交易/换卡提案 → 提取动态变量 `${order_id}` → B 手机条件轮询/刷新并接受 → A 手机校验终态）时，**严禁复用 `run-suite --serials`**，必须使用独立编排命令 `run-scenario`：
+当测试场景需要**两个不同账号共同完成一笔有状态联动**（如 A 发起交易/换卡提案 → 提取动态变量 `${order_id}` → B 条件轮询/刷新并接受或拒绝 → 校验终态）时，**严禁复用 `run-suite --serials`**，必须使用独立编排命令 `run-scenario`。支持两种显式执行模式（`scenario.execution_mode`）：
+- **`multi_device`（默认，跨端双机并行）**：2 个角色绑定不同设备（Android 真机/模拟器、iOS 真机/模拟器 16 种有序组合），可覆盖**并发冲突、实时在线推送联动**与完整双端并行取证。
+- **`single_device_switch`（单机切号串行）**：仅 1 台设备且测试包支持账密/免密邮箱登录时使用；2 个角色复用同一 `device_ref`（仍强制 2 个不同 `account_id`），角色切换前必须经显式 `effect: switch_account` 阶段（`bindings.local.json` 仅存非敏感 `login_identifier` 及可选环境变量名 `login_secret_env`，严禁明文密码），切号前自动为原角色落盘分时截图证据、切号后强制执行四态身份核验（`MATCH`），建议末尾再切回初始账号；`lint_cases.py --scenario` 会自动按 `destructive_order` 要求将其排在普通单账号 `auto` 用例之后。
 
 ```bash
 # 1. 静态预检（零设备调用）：校验 scenario-v1 契约、bindings.local.json 权限/防串号与全部阶段 YAML
 python3 "$RUNNER" run-scenario --scenario ./scenario/scenario.json \
   --bindings ~/.config/mobile-app-agent/bindings.local.json --validate-only
 
-# 2. 正式跨端编排执行（支持 Android 真机/模拟器、iOS 真机/模拟器任意 16 种有序组合）
+# 2. 正式交易编排执行（支持 multi_device 双机 或 single_device_switch 单机切号）
 python3 "$RUNNER" run-scenario --scenario ./scenario/scenario.json \
   --bindings ~/.config/mobile-app-agent/bindings.local.json --out ./artifacts/scenario-01
 ```
 
-**跨端交易强制护栏（`scenario-launch-v1`）**：
+**多账号交易强制护栏（`scenario-launch-v1`）**：
 1. **设备与账号硬隔离**：通过 `device_lease.py` 在全部命令入口（`run-scenario`/`run-suite`/`run-flow`/`inspect`/`wda`）按固定顺序加跨进程设备与账号排他锁；`devices` 自动同时探测 Android 真机/模拟器与 iOS 真机/已启动模拟器（`device_kind`）。
-2. **预登录与防串号核验**：`bindings.local.json` 必须保存在仓库与插件目录外且权限为 `0600`，**严禁存储明文密码**；首笔写操作前强制执行四态身份核对（`MATCH / LOGGED_OUT / MISMATCH / UNKNOWN`），并确保两端设备与账号互不相同。
-3. **阶段保活与 `submit_once` 写状态机**：每个角色仅在场景开始前冷启一次 App（严禁 `clearState` / `clearKeychain`），Stage 间保持前台不重杀；阶段 YAML 须带 `# scenario-stage-v1` 防误跑标记（普通 `run-flow`/`run-suite` 直接拒跑）；`write_once` 阶段写入全局 SQLite 持久日志，**一经发起严禁自动重试或切引擎回退**，结果不明记 `unknown` 并阻断重复重跑直至人工对账。
-4. **双端并行取证与交易级报告**：失败或终态时并行抓取双端截图与脱敏 UI 摘录，输出 `scenario-manifest.json`（`schema: scenario-report-v1`），整笔交易计为 1 条逻辑用例，直接交由 `build_report.py` 渲染离线报告。
+2. **预登录与防串号核验**：`bindings.local.json` 必须保存在仓库与插件目录外且权限为 `0600`，**严禁存储明文密码**；启动、每次 `write_once` 前及每次 `switch_account` 后均强制执行四态身份核对（`MATCH / LOGGED_OUT / MISMATCH / UNKNOWN`，首页未展示账号 ID 时可通过 `account_check.probe_flow` 导航至“我的/个人页”核验），并确保两角色账号互不相同。
+3. **阶段保活与 `submit_once` 写状态机**：每个角色仅在场景开始前冷启一次 App（严禁 `clearState` / `clearKeychain`），Stage 间保持前台不重杀；阶段支持 `observe`（严格只读）、`navigate`（仅安全切页导航）、`write_once`（受控写操作）、`switch_account`（单机切号）；阶段 YAML 须带 `# scenario-stage-v1` 防误跑标记（普通 `run-flow`/`run-suite` 直接拒跑）；`write_once` 阶段写入全局 SQLite 持久日志，**一经发起严禁自动重试或切引擎回退**，结果不明记 `unknown` 并阻断重复重跑直至人工对账。
+4. **双角色取证与交易级报告**：`multi_device` 终态并行抓取双端截图，`single_device_switch` 在切号前采集原角色分时截图 + 终态采集当前角色截图，统一输出 `scenario-manifest.json`（`schema: scenario-report-v1`），整笔交易计为 1 条逻辑用例，直接交由 `build_report.py` 渲染离线报告。
 5. **支付边界**：默认仅允许站内虚拟/预置资产交易（`payment_policy: none`）；`ios_iap_sandbox` 仅限 iOS 真机静态配置，运行期默认 fail-closed 拦截。
+
+## 3.6 属性探索式找 Bug（`explore-fuzz` · Bombadil External）
+
+除了按 `cases.json` 跑固定剧本，还可调用 `explore-fuzz` 结合 [Antithesis Bombadil](https://github.com/antithesishq/bombadil)（`v0.9.0+`，`bombadil external` RPC v0）在测试包上做**LTL 业务不变量校验 + 自主状态空间探索 + 自动缩减最小复现**，专门抓取“返回键脏状态、崩溃/ANR、死胡同页、跨页状态不一致”等剧本难覆盖的深层缺陷：
+
+```bash
+# 1. 开箱通用探索（使用内置 templates/base_mobile.spec.ts：无崩溃/ANR、不跳出 App、无白屏/致命弹窗）
+python3 "$RUNNER" explore-fuzz --platform android --serial "$SERIAL" --app-id "$APP_ID" \
+  --duration 3m --out ./artifacts/explore-01
+
+# 2. 使用 AI 从 PRD 生成的业务 LTL Spec，命中违背后自动 shrink 并导出标准 Maestro 复现 YAML
+python3 "$RUNNER" explore-fuzz --platform android --serial "$SERIAL" --app-id "$APP_ID" \
+  --spec ./explore/feature.spec.ts --duration 5m --shrink --shrink-timeout 2m \
+  --focus-text "Super" --enable-tracking-log --out ./artifacts/explore-feature
+```
+
+- 驱动复用单个 `agent-device` 常驻会话并持 `device_lease` 排他锁；Action 使用语义稳定键（`label`/`resource_id`/`role` + `occurrence`）而非临时 `@ref`，确保 `bombadil external shrink` 可稳定缩减。
+- 默认屏蔽注销/删号/切生产/真实支付及退出登录（加 `--allow-logout` 可放开登出）；Android 支持 `--enable-tracking-log` 同步捕获数数（ThinkingData）`logcat` 事件用于 LTL 埋点断言。
+- 产物包含 `explore-manifest.json`（可直接交 `build_report.py` 渲染离线 HTML）、`repro/repro_*.yaml`（自动导出的标准 Maestro 最小复现脚本）与每步截图。
 
 ## 4. 仅 legacy：常驻 WDA、精简 UI 树和页面地图
 

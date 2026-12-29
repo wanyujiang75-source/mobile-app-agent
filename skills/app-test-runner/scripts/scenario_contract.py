@@ -54,9 +54,12 @@ DEVICE_KINDS = {
 ALLOWED_ENVIRONMENTS = {"sandbox", "staging", "test", "qa", "dev"}
 FORBIDDEN_ENVIRONMENTS = {"prod", "production", "release", "live", "online"}
 ALLOWED_SCENARIO_TYPES = {"peer_trade"}
-ALLOWED_EFFECTS = {"observe", "write_once"}
+ALLOWED_EXECUTION_MODES = {"multi_device", "single_device_switch"}
+ALLOWED_EFFECTS = {"observe", "navigate", "write_once", "switch_account"}
 ALLOWED_WAIT_MODES = {"passive_observe", "active_refresh"}
 ALLOWED_REFRESH_ACTIONS = {"pull_to_refresh", "tap_refresh_id"}
+SWITCH_BUILTIN_VARS = {"login_identifier", "login_secret"}
+ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 
 ALLOWED_YAML_HEADER_KEYS = {"appId", "name"}
 
@@ -69,11 +72,18 @@ OBSERVE_ALLOWED_COMMANDS = {
     "waitForAnimationToEnd",
 }
 
+NAVIGATE_ALLOWED_COMMANDS = OBSERVE_ALLOWED_COMMANDS | {
+    "tapOn",
+    "hideKeyboard",
+    "back",
+}
+
 WRITE_ONCE_ALLOWED_COMMANDS = {
     "tapOn",
     "inputText",
     "eraseText",
     "hideKeyboard",
+    "back",
     "scroll",
     "scrollUntilVisible",
     "extendedWaitUntil",
@@ -81,6 +91,8 @@ WRITE_ONCE_ALLOWED_COMMANDS = {
     "assertVisible",
     "assertNotVisible",
 }
+
+SWITCH_ACCOUNT_ALLOWED_COMMANDS = WRITE_ONCE_ALLOWED_COMMANDS | {"back"}
 
 WRITE_INTERACTION_COMMANDS = {"tapOn", "inputText"}
 
@@ -306,6 +318,12 @@ def load_bindings(
                 f"bindings.accounts.{ref}.environment must be a test/sandbox environment "
                 f"({sorted(ALLOWED_ENVIRONMENTS)}), never production"
             )
+        login_identifier = str(entry.get("login_identifier") or "").strip()[:128]
+        login_secret_env = str(entry.get("login_secret_env") or "").strip()
+        if login_secret_env and not ENV_VAR_NAME_RE.fullmatch(login_secret_env):
+            raise ScenarioContractError(
+                f"bindings.accounts.{ref}.login_secret_env must be an uppercase env var name (e.g. POKEHUB_TEST_PWD), never a plaintext password"
+            )
         accounts[str(ref)] = {
             "account_ref": str(ref),
             "account_id": account_id,
@@ -313,6 +331,8 @@ def load_bindings(
             "environment": environment,
             "tenant": str(entry.get("tenant") or "").strip()[:64],
             "expected_id_text": str(entry.get("expected_id_text") or account_id).strip()[:128],
+            "login_identifier": login_identifier,
+            "login_secret_env": login_secret_env,
         }
 
     return {
@@ -400,7 +420,14 @@ def _walk_yaml_for_audit(
 ) -> tuple[set[str], set[str]]:
     if not steps:
         raise ScenarioContractError(f"stage '{stage_id}': flow must contain at least one Maestro command")
-    allowed_cmds = OBSERVE_ALLOWED_COMMANDS if effect == "observe" else WRITE_ONCE_ALLOWED_COMMANDS
+    if effect == "observe":
+        allowed_cmds = OBSERVE_ALLOWED_COMMANDS
+    elif effect == "navigate":
+        allowed_cmds = NAVIGATE_ALLOWED_COMMANDS
+    elif effect == "switch_account":
+        allowed_cmds = SWITCH_ACCOUNT_ALLOWED_COMMANDS
+    else:
+        allowed_cmds = WRITE_ONCE_ALLOWED_COMMANDS
     placeholders: set[str] = set()
     commands_seen: set[str] = set()
 
@@ -464,10 +491,11 @@ def _walk_yaml_for_audit(
         else:
             raise ScenarioContractError(f"stage '{stage_id}' step[{idx}]: unsupported Maestro step type")
 
-    if effect == "write_once" and not (commands_seen & WRITE_INTERACTION_COMMANDS):
+    if effect in {"write_once", "switch_account"} and not (commands_seen & WRITE_INTERACTION_COMMANDS):
+        kind_desc = "assert-only pseudo-write flows are forbidden" if effect == "write_once" else "assert-only switch flows are forbidden"
         raise ScenarioContractError(
-            f"stage '{stage_id}': write_once stage must contain at least one UI action "
-            f"({sorted(WRITE_INTERACTION_COMMANDS)}); assert-only pseudo-write flows are forbidden"
+            f"stage '{stage_id}': {effect} stage must contain at least one UI action "
+            f"({sorted(WRITE_INTERACTION_COMMANDS)}); {kind_desc}"
         )
 
     return placeholders, commands_seen
@@ -552,6 +580,8 @@ class CompiledScenario:
     stage_digests: dict[str, str]
     roles: dict[str, dict[str, Any]]
     stages: list[CompiledStage]
+    execution_mode: str = "multi_device"
+    restores_initial_role: bool = False
 
 
 def _validate_payment_policy(policy: Any, *, role_name: str, platform: str, device_kind: str) -> dict[str, Any]:
@@ -683,6 +713,9 @@ def load_and_validate_scenario(
     scenario_type = str(doc.get("scenario_type") or "peer_trade").strip().lower()
     if scenario_type not in ALLOWED_SCENARIO_TYPES:
         raise ScenarioContractError(f"scenario.scenario_type must be one of {sorted(ALLOWED_SCENARIO_TYPES)}")
+    execution_mode = str(doc.get("execution_mode") or "multi_device").strip().lower()
+    if execution_mode not in ALLOWED_EXECUTION_MODES:
+        raise ScenarioContractError(f"scenario.execution_mode must be one of {sorted(ALLOWED_EXECUTION_MODES)}")
     scenario_id = str(doc.get("id") or "").strip()
     case_id = str(doc.get("case_id") or "").strip()
     requirement_id = str(doc.get("requirement_id") or "").strip()
@@ -751,8 +784,14 @@ def load_and_validate_scenario(
             raise ScenarioContractError(f"roles.{role_name}.account_ref is required")
         if not app_id or not APP_ID_RE.fullmatch(app_id):
             raise ScenarioContractError(f"roles.{role_name}.app_id must be a valid package/bundle ID")
-        if device_ref in seen_device_refs:
-            raise ScenarioContractError(f"roles.{role_name}.device_ref '{device_ref}' duplicates another role")
+        if execution_mode == "multi_device":
+            if device_ref in seen_device_refs:
+                raise ScenarioContractError(f"roles.{role_name}.device_ref '{device_ref}' duplicates another role")
+        else:
+            if seen_device_refs and device_ref not in seen_device_refs:
+                raise ScenarioContractError(
+                    f"roles.{role_name}.device_ref '{device_ref}' must match shared device_ref in single_device_switch mode"
+                )
         seen_device_refs.add(device_ref)
         if account_ref in seen_account_refs:
             raise ScenarioContractError(f"roles.{role_name}.account_ref '{account_ref}' duplicates another role")
@@ -781,8 +820,14 @@ def load_and_validate_scenario(
                     f"roles.{role_name}: account environment '{resolved_account['environment']}' != scenario '{environment}'"
                 )
             dev_ident = (resolved_device["platform"], resolved_device["serial"])
-            if dev_ident in seen_device_identities:
-                raise ScenarioContractError(f"roles.{role_name}: physical/simulator serial '{dev_ident[1]}' shared by two roles")
+            if execution_mode == "multi_device":
+                if dev_ident in seen_device_identities:
+                    raise ScenarioContractError(f"roles.{role_name}: physical/simulator serial '{dev_ident[1]}' shared by two roles")
+            else:
+                if seen_device_identities and dev_ident not in seen_device_identities:
+                    raise ScenarioContractError(
+                        f"roles.{role_name}: single_device_switch mode requires both roles to share one physical/simulator serial"
+                    )
             seen_device_identities.add(dev_ident)
             acct_id = resolved_account["account_id"]
             if acct_id in seen_account_ids:
@@ -843,7 +888,7 @@ def load_and_validate_scenario(
             p_hdr, p_steps = parse_maestro_yaml_documents(probe_text)
             _audit_header(p_hdr, expected_app_id=app_id, stage_id=f"account_probe:{role_name}")
             p_used, _ = _walk_yaml_for_audit(
-                p_steps, effect="observe", payment_mode=payment_policy["mode"], stage_id=f"account_probe:{role_name}"
+                p_steps, effect="navigate", payment_mode=payment_policy["mode"], stage_id=f"account_probe:{role_name}"
             )
             if p_used:
                 raise ScenarioContractError(
@@ -892,6 +937,10 @@ def load_and_validate_scenario(
             raise ScenarioContractError(f"stage '{stage_id}'.role '{role_name}' is not declared in scenario.roles")
         if effect not in ALLOWED_EFFECTS:
             raise ScenarioContractError(f"stage '{stage_id}'.effect must be one of {sorted(ALLOWED_EFFECTS)}")
+        if effect == "switch_account" and execution_mode != "single_device_switch":
+            raise ScenarioContractError(
+                f"stage '{stage_id}': effect='switch_account' is only permitted when execution_mode='single_device_switch'"
+            )
 
         role_info = roles[role_name]
         payment_mode = role_info["payment_policy"]["mode"]
@@ -984,16 +1033,34 @@ def load_and_validate_scenario(
             used_placeholders, _ = _walk_yaml_for_audit(
                 steps, effect=effect, payment_mode=payment_mode, stage_id=stage_id
             )
-            undeclared = used_placeholders - declared_input_names
+            allowed_flow_vars = (
+                declared_input_names | SWITCH_BUILTIN_VARS
+                if effect == "switch_account"
+                else declared_input_names
+            )
+            undeclared = used_placeholders - allowed_flow_vars
             if undeclared:
                 raise ScenarioContractError(
                     f"stage '{stage_id}': flow uses undeclared placeholder(s) {sorted(undeclared)}; declare them in stage.inputs"
                 )
-            referenced_input_names.update(used_placeholders)
-            active_write_consumed_inputs.update(used_placeholders)
+            if effect == "switch_account" and bindings is not None:
+                acct_meta = role_info["account"] or {}
+                if "login_identifier" in used_placeholders and not acct_meta.get("login_identifier"):
+                    raise ScenarioContractError(
+                        f"stage '{stage_id}': switch_account flow uses '${{login_identifier}}' but "
+                        f"bindings.accounts.{role_info['account_ref']}.login_identifier is missing"
+                    )
+                if "login_secret" in used_placeholders and not acct_meta.get("login_secret_env"):
+                    raise ScenarioContractError(
+                        f"stage '{stage_id}': switch_account flow uses '${{login_secret}}' but "
+                        f"bindings.accounts.{role_info['account_ref']}.login_secret_env is missing"
+                    )
+            used_stage_inputs = used_placeholders - (SWITCH_BUILTIN_VARS if effect == "switch_account" else set())
+            referenced_input_names.update(used_stage_inputs)
+            active_write_consumed_inputs.update(used_stage_inputs)
             flow_path = candidate
-        elif effect == "write_once":
-            raise ScenarioContractError(f"stage '{stage_id}': write_once stage requires a flow YAML file")
+        elif effect in {"write_once", "switch_account"}:
+            raise ScenarioContractError(f"stage '{stage_id}': {effect} stage requires a flow YAML file")
 
         # Exports (unique, never overwrite earlier variables)
         exports: dict[str, dict[str, Any]] = {}
@@ -1118,10 +1185,10 @@ def load_and_validate_scenario(
             "assert_same_row_vars": assert_same_row_vars,
         }
 
-        # Reject no-op empty observe stages
-        if effect == "observe" and flow_path is None and wait_until is None and not exports and assert_spec is None:
+        # Reject no-op empty observe/navigate stages
+        if effect in {"observe", "navigate"} and flow_path is None and wait_until is None and not exports and assert_spec is None:
             raise ScenarioContractError(
-                f"stage '{stage_id}': empty observe stage with no flow/wait_until/export/assert is forbidden"
+                f"stage '{stage_id}': empty {effect} stage with no flow/wait_until/export/assert is forbidden"
             )
 
         compiled_stages.append(
@@ -1139,6 +1206,25 @@ def load_and_validate_scenario(
                 assert_spec=assert_spec,
             )
         )
+
+    # Enforce explicit switch_account transitions when two roles share one device
+    restores_initial_role = False
+    if execution_mode == "single_device_switch":
+        active_role = compiled_stages[0].role
+        initial_role = active_role
+        switch_count = 0
+        for st in compiled_stages[1:]:
+            if st.role != active_role:
+                if st.effect != "switch_account":
+                    raise ScenarioContractError(
+                        f"stage '{st.id}' changes active role from '{active_role}' to '{st.role}' "
+                        "without an explicit effect='switch_account' transition stage"
+                    )
+                switch_count += 1
+                active_role = st.role
+            elif st.effect == "switch_account":
+                switch_count += 1
+        restores_initial_role = (active_role == initial_role and switch_count >= 2)
 
     # Enforce peer_trade completeness: prevents empty/single-sided/pseudo-write/uncorrelated scenarios from falsely passing!
     if scenario_type == "peer_trade":
@@ -1203,4 +1289,6 @@ def load_and_validate_scenario(
         stage_digests=stage_digests,
         roles=roles,
         stages=compiled_stages,
+        execution_mode=execution_mode,
+        restores_initial_role=restores_initial_role,
     )

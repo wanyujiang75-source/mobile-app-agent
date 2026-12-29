@@ -22,6 +22,12 @@ PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
 OK = device.CmdOut(0, '{"success":true,"data":{}}', "")
+MAESTRO_HELP = device.CmdOut(0, "      --[no-]reinstall-driver\n", "")
+DRIVER_LIST = ["shell", "pm", "list", "packages"]
+
+
+def packages(*names):
+    return device.CmdOut(0, "".join(f"package:{name}\n" for name in names), "")
 
 
 def failure(code, message, **details):
@@ -42,6 +48,24 @@ def cli(*argv, expected=0):
 
 
 class DiscoveryAndRoutingTests(unittest.TestCase):
+    def test_android_driver_probe_distinguishes_disabled_missing_and_failed(self):
+        both = packages(*device.MAESTRO_DRIVERS)
+        failed = device.CmdOut(1, "", "device offline")
+        with patch.object(device, "run_text") as run:
+            run.return_value = both
+            self.assertTrue(device.android_maestro_driver_ready("adb", "D1"))
+            run.assert_called_once_with(
+                ["adb", "-s", "D1", *DRIVER_LIST, "-e", "--user", "0", "dev.mobile.maestro"], timeout=3.0)
+            for enabled, ready in ((both, True), (packages("dev.mobile.maestro"), False), (failed, False)):
+                run.side_effect = [OK, both, enabled]
+                entry = device._probe_one_android("adb", "D1", "device", {}, fast=True)
+                self.assertIs(entry["maestro_driver_ready"], ready)
+                self.assertEqual("probe_error" in entry, enabled == failed)
+                if enabled == failed:
+                    self.assertIn("device offline", entry["probe_error"])
+            run.side_effect = [failed]
+            self.assertFalse(device.inspect_android_maestro_drivers("adb", "D1")["ok"])
+
     def test_ignores_known_old_npm_install_without_executing_node(self):
         with tempfile.TemporaryDirectory(dir=HERE) as root, patch.object(device, "run_text") as run:
             package = Path(root) / "node_modules" / "agent-device"
@@ -218,11 +242,21 @@ class ExecutionTests(unittest.TestCase):
         self.run = self.enterContext(patch.object(device, "run_text", side_effect=self.simulate))
         self.replays = []
         self.shots = []
+        self.maestro_results = []
+        self.driver_queries = []
+        self.uninstall_results = []
+        self.maestro_help = MAESTRO_HELP
 
     def simulate(self, args, timeout=15):
+        if args == ["maestro", "test", "--help"]:
+            return self.maestro_help
         if args[0] == "maestro":
-            return device.CmdOut(0, "Maestro passed", "")
+            return self.maestro_results.pop(0) if self.maestro_results else device.CmdOut(0, "Maestro passed", "")
         if args[0] == "adb":
+            if args[3:7] == DRIVER_LIST and self.driver_queries:
+                return self.driver_queries.pop(0)
+            if args[3] == "uninstall":
+                return self.uninstall_results.pop(0) if self.uninstall_results else device.CmdOut(0, "Success", "")
             return device.CmdOut(0, "", "")
         if args[1] == "replay" and self.replays:
             return self.replays.pop(0)
@@ -236,6 +270,9 @@ class ExecutionTests(unittest.TestCase):
     def commands(self, tool="agent-device"):
         return [c.args[0] for c in self.run.call_args_list if c.args[0][0] == tool]
 
+    def maestro_tests(self):
+        return [cmd for cmd in self.commands("maestro") if "--help" not in cmd]
+
     def flow(self, name, body=None):
         path = self.flows / name
         if body is None:
@@ -247,8 +284,8 @@ class ExecutionTests(unittest.TestCase):
         return cli(*args, "--platform", platform, "--serial", "D1", "--app-id", "com.example",
                    "--out", str(self.out), expected=expected)
 
-    def suite(self, *args, expected=0):
-        summary = self.execute("run-suite", "--flows-dir", str(self.flows), *args, expected=expected)
+    def suite(self, *args, platform="ios", expected=0):
+        summary = self.execute("run-suite", "--flows-dir", str(self.flows), *args, platform=platform, expected=expected)
         manifest = json.loads(Path(summary["manifest_path"]).read_text(encoding="utf-8"))
         return summary, manifest["cases"]
 
@@ -372,36 +409,181 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(result["diagnosis"], "unknown")
         self.wda.assert_not_called()
 
-    def test_android_recovery_reinstalls_driver(self):
-        replies = [device.CmdOut(1, "UNAVAILABLE", ""), OK]
-
-        def simulate(args, timeout=15):
-            return replies.pop(0) if args[0] == "maestro" else self.simulate(args, timeout)
-
-        self.run.side_effect = simulate
-        with patch.object(device, "android_maestro_driver_ready", return_value=True):
-            result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android")["result"]
-        first, second = self.commands("maestro")
+    def test_android_recovery_force_stops_without_rechecking_driver(self):
+        self.maestro_results = [device.CmdOut(1, "UNAVAILABLE", ""), OK]
+        self.driver_queries = [packages(*device.MAESTRO_DRIVERS)] * 2 + [device.CmdOut(1, "", "offline")]
+        result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android")["result"]
+        first, second = self.maestro_tests()
         self.assertIn("--no-reinstall-driver", first)
         self.assertIn("--no-reinstall-driver", second)
         self.assertTrue(result["skip_driver_reinstall"])
+        self.assertFalse(result["driver_reinstalled"])
+        self.assertEqual(len(self.driver_queries), 1)
         self.assertIn("android-driver-reset", result["log"])
         stops = [cmd[-1] for cmd in self.commands("adb") if "force-stop" in cmd]
         self.assertEqual(stops[3:6], ["dev.mobile.maestro.test", "dev.mobile.maestro", "com.example"])
 
-    def test_android_driver_recovery_reinstalls_only_when_package_missing(self):
-        replies = [device.CmdOut(1, "UNAVAILABLE: transport closed", ""), OK]
+    def test_android_cold_and_partial_driver_keep_flag_on_every_case(self):
+        self.flow("A.yaml")
+        self.flow("B.yaml")
+        for installed in (packages(), packages("dev.mobile.maestro"), packages("dev.mobile.maestro.test")):
+            with self.subTest(installed=installed):
+                self.run.reset_mock()
+                self.driver_queries = [installed, installed]
+                self.suite(platform="android")
+                self.assertEqual(len(self.maestro_tests()), 2)
+                for cmd in self.maestro_tests():
+                    self.assertIn("--no-reinstall-driver", cmd)
+                self.assertEqual(self.commands("maestro").count(["maestro", "test", "--help"]), 1)
+                self.assertFalse(any("uninstall" in cmd for cmd in self.commands("adb")))
 
-        def simulate(args, timeout=15):
-            return replies.pop(0) if args[0] == "maestro" else self.simulate(args, timeout)
+    def test_android_recovery_and_reproduction_keep_flag_after_driver_disappears(self):
+        self.driver_queries = [packages(*device.MAESTRO_DRIVERS)] * 2 + [packages()]
+        self.maestro_results = [device.CmdOut(1, "UNAVAILABLE", ""),
+                                device.CmdOut(1, "Assertion is false", ""), OK]
+        result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android", expected=1)["result"]
+        self.assertEqual(result["reproduction_status"], "not_reproduced")
+        self.assertEqual(len(self.maestro_tests()), 3)
+        for cmd in self.maestro_tests():
+            self.assertIn("--no-reinstall-driver", cmd)
+        self.assertEqual(self.driver_queries, [packages()])
 
-        self.run.side_effect = simulate
-        with patch.object(device, "android_maestro_driver_ready", side_effect=[True, False]):
-            result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android")["result"]
-        first, second = self.commands("maestro")
-        self.assertIn("--no-reinstall-driver", first)
-        self.assertNotIn("--no-reinstall-driver", second)
+    def test_android_persistent_grpc_failure_suggests_refresh(self):
+        self.maestro_results = [device.CmdOut(1, "io.grpc.StatusRuntimeException", "")] * 2
+        result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android", expected=1)["result"]
+        self.assertIn("--reinstall-driver", result["log"])
+        self.assertEqual(len(self.maestro_tests()), 2)
+
+    def test_disabled_driver_and_failed_query_abort_worker(self):
+        self.flow("A.yaml")
+        self.flow("B.yaml")
+        for enabled in (packages("dev.mobile.maestro"), packages(), device.CmdOut(1, "", "adb server offline")):
+            with self.subTest(enabled=enabled):
+                self.run.reset_mock()
+                self.driver_queries = [packages(*device.MAESTRO_DRIVERS), enabled]
+                _, cases = self.suite(platform="android", expected=1)
+                self.assertEqual(self.commands("maestro"), [["maestro", "test", "--help"]])
+                self.assertEqual(len(self.commands("adb")), 2)
+                for case in cases:
+                    self.assertEqual(case["status"], "error")
+                    if enabled.code:
+                        self.assertIn("adb server offline", case["log"])
+                    else:
+                        self.assertIn("Disabled", case["log"])
+                        self.assertIn("dev.mobile.maestro.test", case["log"])
+                        self.assertIn("Re-enable", case["log"])
+                        self.assertIn("--reinstall-driver", case["log"])
+
+    def test_refresh_once_for_five_cases_and_never_for_agent_only_shard(self):
+        for index in range(5):
+            self.flow(f"{index}A.yaml")
+            self.flow(f"{index}B.ad")
+        self.driver_queries = [packages(*device.MAESTRO_DRIVERS, "dev.mobile.maestro.extra"), packages()]
+        self.maestro_results = [device.CmdOut(1, "UNAVAILABLE", ""), OK]
+        workers = []
+
+        def create_worker(*args):
+            worker = worker_type(*args)
+            workers.append(worker)
+            return worker
+
+        worker_type = device._DeviceWorker
+        with patch.object(device, "_DeviceWorker", side_effect=create_worker):
+            cli("run-suite", "--flows-dir", str(self.flows), "--platform", "android", "--serials", "D1,D2",
+                "--app-id", "com.example", "--out", str(self.out), "--reinstall-driver")
+        self.assertEqual({w.serial: w.driver_reinstalled for w in workers}, {"D1": True, "D2": False})
+        lookup = ["adb", "-s", "D1", *DRIVER_LIST, "--user", "0", "dev.mobile.maestro"]
+        refresh = [cmd for cmd in self.commands("adb") if "uninstall" in cmd or cmd[3:7] == DRIVER_LIST]
+        self.assertEqual(refresh, [lookup, ["adb", "-s", "D1", "uninstall", "dev.mobile.maestro.test"],
+                                  ["adb", "-s", "D1", "uninstall", "dev.mobile.maestro"], lookup])
+        self.assertEqual(len(self.maestro_tests()), 6)
+        self.assertEqual(self.commands("maestro").count(["maestro", "test", "--help"]), 1)
+        for cmd in self.maestro_tests():
+            self.assertIn("--no-reinstall-driver", cmd)
+            self.assertIn("D1", cmd)
+        self.assertEqual(sum("replay" in cmd for cmd in self.commands()), 5)
+
+    def test_flow_reports_actual_driver_actions_and_refresh_only_uninstalls_present_packages(self):
+        path = self.flow("A.yaml")
+        for installed in ((), ("dev.mobile.maestro",), ("dev.mobile.maestro.test",)):
+            with self.subTest(installed=installed):
+                self.run.reset_mock()
+                self.driver_queries = [packages(*installed), packages()]
+                result = self.execute("run-flow", "--flow", path, "--reinstall-driver", platform="android")["result"]
+                self.assertTrue(result["driver_reinstalled"])
+                self.assertTrue(result["skip_driver_reinstall"])
+                self.assertEqual([cmd[-1] for cmd in self.commands("adb") if "uninstall" in cmd], list(installed))
+                self.assertIn("--no-reinstall-driver", self.maestro_tests()[0])
+        result = self.execute("run-flow", "--flow", path, "--engine", "agent-device", platform="android")["result"]
+        self.assertFalse(result["driver_reinstalled"])
         self.assertFalse(result["skip_driver_reinstall"])
+
+    def test_refresh_rejected_before_device_actions(self):
+        for platform, engine, name in (("ios", "auto", "A.yaml"), ("android", "agent-device", "A.yaml"),
+                                       ("android", "auto", "A.ad"), ("android", "legacy", "A.ad")):
+            for entry in (["run-flow", "--flow", self.flow(name)], ["run-suite", "--flows-dir", str(self.flows)]):
+                with self.subTest(platform=platform, engine=engine, entry=entry):
+                    error = self.execute(*entry, "--engine", engine, "--reinstall-driver", platform=platform, expected=2)
+                    self.assertIn("--reinstall-driver", error["error"])
+            (self.flows / name).unlink()
+        self.run.assert_not_called()
+
+    def test_failed_refresh_never_repeats_on_later_cases(self):
+        self.flow("A.yaml")
+        self.flow("B.yaml")
+        both = packages(*device.MAESTRO_DRIVERS)
+        offline = device.CmdOut(1, "", "adb server offline")
+        success = device.CmdOut(0, "Success", "")
+        for queries, uninstalls, expected_error in (
+            ([offline], [], "adb server offline"),
+            ([both], [device.CmdOut(0, "Failure", "")], "dev.mobile.maestro.test"),
+            ([both], [success, offline], "Failed to uninstall dev.mobile.maestro on"),
+            ([both, offline], [success, success], "adb server offline"),
+            ([both, packages("dev.mobile.maestro.test")], [success, success], "still installed"),
+        ):
+            with self.subTest(error=expected_error):
+                self.run.reset_mock()
+                self.driver_queries = queries.copy()
+                self.uninstall_results = uninstalls.copy()
+                _, cases = self.suite("--reinstall-driver", platform="android", expected=1)
+                self.assertEqual(self.maestro_tests(), [])
+                self.assertEqual(len(self.commands("adb")), len(queries) + len(uninstalls))
+                for case in cases:
+                    self.assertEqual(case["status"], "error")
+                    self.assertIn(expected_error, case["log"])
+                    self.assertIn("dev.mobile.maestro", case["log"])
+
+    def test_incompatible_maestro_fails_before_refresh(self):
+        for help_result in (device.CmdOut(0, "--reinstall-driver", ""), device.CmdOut(1, "", "help failed")):
+            with self.subTest(help_result=help_result):
+                self.run.reset_mock()
+                self.maestro_help = help_result
+                result = self.execute("run-flow", "--flow", self.flow("A.yaml"), "--reinstall-driver",
+                                      platform="android", expected=1)["result"]
+                self.assertIn("--no-reinstall-driver", result["log"])
+                self.assertIn("Incompatible Maestro CLI" if not help_result.code else "help failed", result["log"])
+                self.assertFalse(result["skip_driver_reinstall"])
+                self.assertFalse(result["driver_reinstalled"])
+                self.assertEqual(self.commands("adb"), [])
+                self.assertEqual(self.maestro_tests(), [])
+
+    def test_install_denial_overrides_transient_error_and_stops_remaining_suite(self):
+        for index in range(5):
+            self.flow(f"{index}.yaml")
+        for denial in ("INSTALL_FAILED_USER_RESTRICTED", "INSTALL_CANCELED_BY_USER",
+                       "dev.mobile.maestro was not installed", "dev.mobile.maestro.test was not installed",
+                       "Failed to install Android Maestro driver"):
+            with self.subTest(denial=denial):
+                self.run.reset_mock()
+                self.maestro_results = [device.CmdOut(1, denial + "\n" + "x" * 7100, "UNAVAILABLE")]
+                _, cases = self.suite("--error-retries", "2", platform="android", expected=1)
+                self.assertEqual(len(self.maestro_tests()), 1)
+                self.assertEqual(len(cases), 5)
+                for case in cases:
+                    self.assertEqual(case["status"], "error")
+                    self.assertIn(denial, case["log"])
+                    self.assertIn("USB installation", case["log"])
+                    self.assertNotIn("Recovery:", case["log"])
 
     def test_maestro_unavailable_hint_is_not_misclassified_as_transient_infra(self):
         log = (
@@ -464,6 +646,8 @@ class ExecutionTests(unittest.TestCase):
         paths = []
 
         def simulate(args, timeout=15):
+            if "--help" in args or args[3:7] == DRIVER_LIST:
+                return self.simulate(args, timeout)
             if args[0] == "maestro":
                 return device.CmdOut(1, 'Tap on "Home"... FAILED', "")
             if "force-stop" in args:
@@ -580,7 +764,7 @@ class ExecutionTests(unittest.TestCase):
         result = self.execute("run-flow", "--flow", path, platform="android")["result"]
         self.assertEqual(result["engine"], "legacy")
         self.assertEqual(self.commands(), [])
-        self.assertEqual(len(self.commands("maestro")), 1)
+        self.assertEqual(len(self.maestro_tests()), 1)
         self.restore.assert_called_once_with("adb", "D1")
 
     def test_auto_yaml_switches_on_capability_errors_only(self):
@@ -619,23 +803,19 @@ class ExecutionTests(unittest.TestCase):
 
     def test_android_maestro_error_does_not_trigger_reproduction(self):
         log = "Warning: Element not found: 稍后\nParsing Failed"
-        self.run.side_effect = lambda args, timeout=15: (
-            device.CmdOut(1, log, "") if args[0] == "maestro" else OK
-        )
+        self.maestro_results = [device.CmdOut(1, log, "")]
         result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android", expected=1)["result"]
-        self.assertEqual(len(self.commands("maestro")), 1)
+        self.assertEqual(len(self.maestro_tests()), 1)
         self.assertEqual(result["status"], "error")
         self.assertNotIn("defect_label", result)
         self.assertIn(log, result["log"])
 
     def test_android_uses_full_maestro_output_before_log_truncation(self):
         log = "Parsing Failed\n" + "x" * 7000 + '\nAssert that "Home" is visible... FAILED'
-        self.run.side_effect = lambda args, timeout=15: (
-            device.CmdOut(1, log, "") if args[0] == "maestro" else OK
-        )
+        self.maestro_results = [device.CmdOut(1, log, "")]
         result = self.execute("run-flow", "--flow", self.flow("A.yaml"), platform="android", expected=1)["result"]
         self.assertEqual(result["status"], "error")
-        self.assertEqual(len(self.commands("maestro")), 1)
+        self.assertEqual(len(self.maestro_tests()), 1)
         self.assertEqual(result["diagnosis"], "script_syntax")
 
     def test_legacy_reproduction_does_not_repeat_failed_capability_probe(self):

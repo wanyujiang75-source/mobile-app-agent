@@ -1476,5 +1476,303 @@ class Round4RemediationTests(unittest.TestCase):
                 br.build_scenario_report(m)
 
 
+class SingleDeviceSwitchAndNavigationTests(unittest.TestCase):
+    def _write_single_device_fixture(self, root: Path, *, include_restore: bool = True, omit_switch_stage: bool = False):
+        sc_dir = root / "scenario_sds"
+        flows_dir = sc_dir / "flows"
+        flows_dir.mkdir(parents=True, exist_ok=True)
+        (flows_dir / "probe_a.yaml").write_text(
+            f"# {scenario_contract.STAGE_MARKER}\nappId: com.test.tcgp\n---\n- tapOn: Me\n", encoding="utf-8"
+        )
+        (flows_dir / "probe_b.yaml").write_text(
+            f"# {scenario_contract.STAGE_MARKER}\nappId: com.test.tcgp\n---\n- tapOn: Me\n", encoding="utf-8"
+        )
+        (flows_dir / "create.yaml").write_text(
+            f"# {scenario_contract.STAGE_MARKER}\nappId: com.test.tcgp\n---\n- tapOn: Send Request\n", encoding="utf-8"
+        )
+        (flows_dir / "switch_to_b.yaml").write_text(
+            f"# {scenario_contract.STAGE_MARKER}\nappId: com.test.tcgp\n---\n- tapOn: Log Out\n- inputText: '${{login_identifier}}'\n- tapOn: LOG IN\n",
+            encoding="utf-8",
+        )
+        (flows_dir / "reject_b.yaml").write_text(
+            f"# {scenario_contract.STAGE_MARKER}\nappId: com.test.tcgp\n---\n- tapOn: '${{card_id}}'\n- tapOn: Refuse\n",
+            encoding="utf-8",
+        )
+        (flows_dir / "switch_to_a.yaml").write_text(
+            f"# {scenario_contract.STAGE_MARKER}\nappId: com.test.tcgp\n---\n- tapOn: Log Out\n- inputText: '${{login_identifier}}'\n- tapOn: LOG IN\n",
+            encoding="utf-8",
+        )
+        (flows_dir / "open_closed.yaml").write_text(
+            f"# {scenario_contract.STAGE_MARKER}\nappId: com.test.tcgp\n---\n- tapOn: Exchange\n- tapOn: Closed\n",
+            encoding="utf-8",
+        )
+
+        stages = [
+            {
+                "id": "s1_create",
+                "role": "initiator",
+                "effect": "write_once",
+                "flow": "flows/create.yaml",
+                "export": {"card_id": {"regex": r"CARD:([A-Z0-9-]+)", "group": 1}},
+            },
+        ]
+        if not omit_switch_stage:
+            stages.append({
+                "id": "s2_switch_b",
+                "role": "responder",
+                "effect": "switch_account",
+                "flow": "flows/switch_to_b.yaml",
+            })
+        stages.append({
+            "id": "s3_reject",
+            "role": "responder",
+            "effect": "write_once",
+            "inputs": {"card_id": "${card_id}"},
+            "flow": "flows/reject_b.yaml",
+        })
+        if include_restore:
+            stages.append({
+                "id": "s4_switch_a",
+                "role": "initiator",
+                "effect": "switch_account",
+                "flow": "flows/switch_to_a.yaml",
+            })
+            stages.append({
+                "id": "s5_nav_closed",
+                "role": "initiator",
+                "effect": "navigate",
+                "flow": "flows/open_closed.yaml",
+            })
+            stages.append({
+                "id": "s6_verify",
+                "role": "initiator",
+                "effect": "observe",
+                "inputs": {"card_id": "${card_id}"},
+                "assert": {
+                    "terminal_status_text": "Rejected",
+                    "same_row_fields": ["${card_id}", "Rejected"],
+                },
+            })
+        else:
+            stages.append({
+                "id": "s4_verify_b",
+                "role": "responder",
+                "effect": "observe",
+                "inputs": {"card_id": "${card_id}"},
+                "assert": {
+                    "terminal_status_text": "Rejected",
+                    "same_row_fields": ["${card_id}", "Rejected"],
+                },
+            })
+
+        sc = {
+            "schema": "scenario-v1",
+            "scenario_type": "peer_trade",
+            "execution_mode": "single_device_switch",
+            "id": "SC-SDS-001",
+            "case_id": "TC-SDS-001",
+            "requirement_id": "REQ-1",
+            "project_id": "poke-qa",
+            "title": "单机切号交易拒绝闭环",
+            "environment": "test",
+            "roles": {
+                "initiator": {
+                    "platform": "android",
+                    "device_kind": "android-emulator",
+                    "device_ref": "dev_shared",
+                    "account_ref": "acct_a",
+                    "app_id": "com.test.tcgp",
+                    "account_check": {"probe_flow": "flows/probe_a.yaml", "regex": r"Hub ID:([A-Z0-9]+)"},
+                },
+                "responder": {
+                    "platform": "android",
+                    "device_kind": "android-emulator",
+                    "device_ref": "dev_shared",
+                    "account_ref": "acct_b",
+                    "app_id": "com.test.tcgp",
+                    "account_check": {"probe_flow": "flows/probe_b.yaml", "regex": r"Hub ID:([A-Z0-9]+)"},
+                },
+            },
+            "stages": stages,
+        }
+        sc_path = sc_dir / "scenario.json"
+        sc_path.write_text(json.dumps(sc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        bind = {
+            "devices": {
+                "dev_shared": {
+                    "platform": "android",
+                    "device_kind": "android-emulator",
+                    "serial": "emulator-5554",
+                }
+            },
+            "accounts": {
+                "acct_a": {
+                    "account_id": "JY75E8V4",
+                    "environment": "test",
+                    "expected_id_text": "JY75E8V4",
+                    "login_identifier": "user_a@example.test",
+                },
+                "acct_b": {
+                    "account_id": "LEG6JGY9",
+                    "environment": "test",
+                    "expected_id_text": "LEG6JGY9",
+                    "login_identifier": "user_b@example.test",
+                },
+            },
+        }
+        bind_path = root / "bindings.local.json"
+        bind_path.write_text(json.dumps(bind, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(bind_path, 0o600)
+        return sc_path, bind_path
+
+    def test_single_device_switch_contract_and_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sc_path, bind_path = self._write_single_device_fixture(root)
+            compiled = scenario_contract.load_and_validate_scenario(sc_path, bindings_path=bind_path)
+            self.assertEqual(compiled.execution_mode, "single_device_switch")
+            self.assertTrue(compiled.restores_initial_role)
+
+            # Missing switch_account between initiator -> responder MUST fail statically
+            sc_bad, bind_bad = self._write_single_device_fixture(root / "bad1", omit_switch_stage=True)
+            with self.assertRaisesRegex(scenario_contract.ScenarioContractError, "switch_account"):
+                scenario_contract.load_and_validate_scenario(sc_bad, bindings_path=bind_bad)
+
+            # Distinct accounts still enforced even on shared device
+            bind_same = json.loads(bind_path.read_text(encoding="utf-8"))
+            bind_same["accounts"]["acct_b"]["account_id"] = "JY75E8V4"
+            bad_bind_path = root / "same_acct.json"
+            bad_bind_path.write_text(json.dumps(bind_same), encoding="utf-8")
+            os.chmod(bad_bind_path, 0o600)
+            with self.assertRaisesRegex(scenario_contract.ScenarioContractError, "shared by two roles"):
+                scenario_contract.load_and_validate_scenario(sc_path, bindings_path=bad_bind_path)
+
+    def test_single_device_switch_runtime_report_and_lint_ordering(self):
+        tools = {"agent_device": "/usr/local/bin/agent-device", "agent_device_plugins": ["@agent-device/maestro"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sc_path, bind_path = self._write_single_device_fixture(root)
+
+            state = {"logged_in": "JY75E8V4", "on_profile": False, "created": False, "rejected": False, "on_closed": False}
+
+            def fake_sds_cmd(cmd, timeout=30.0):
+                sub = cmd[1]
+                if sub == "open":
+                    return local_device.CmdOut(0, json.dumps({"ok": True}), "")
+                if sub == "close":
+                    return local_device.CmdOut(0, json.dumps({"ok": True}), "")
+                if sub == "screenshot":
+                    Path(cmd[2]).write_bytes(PNG)
+                    return local_device.CmdOut(0, json.dumps({"ok": True}), "")
+                if sub == "replay":
+                    yaml_txt = Path(cmd[2]).read_text(encoding="utf-8")
+                    if "tapOn: Me" in yaml_txt:
+                        state["on_profile"] = True
+                    elif "user_b@example.test" in yaml_txt:
+                        state["logged_in"] = "LEG6JGY9"
+                        state["on_profile"] = False
+                    elif "user_a@example.test" in yaml_txt:
+                        state["logged_in"] = "JY75E8V4"
+                        state["on_profile"] = False
+                    elif "Send Request" in yaml_txt:
+                        state["created"] = True
+                    elif "Refuse" in yaml_txt:
+                        state["rejected"] = True
+                    elif "tapOn: Closed" in yaml_txt:
+                        state["on_closed"] = True
+                    return local_device.CmdOut(0, json.dumps({"ok": True}), "")
+                if sub == "snapshot":
+                    lines = ["Market", "Exchange", "Me"]
+                    if state["on_profile"]:
+                        lines.append(f"Hub ID:{state['logged_in']}")
+                    if state["created"]:
+                        lines.append("CARD:A1-070")
+                    if state["rejected"] and state["on_closed"]:
+                        lines.append("CARD:A1-070 Rejected")
+                    return local_device.CmdOut(0, json.dumps({"ok": True, "lines": lines}), "")
+                return local_device.CmdOut(0, json.dumps({"ok": True}), "")
+
+            code, summary = scenario_runner.run_scenario(
+                sc_path,
+                bind_path,
+                root / "out_sds",
+                tools=tools,
+                run_cmd=fake_sds_cmd,
+                lock_dir=root / "locks",
+                journal_db_path=root / "j_sds.sqlite3",
+            )
+            self.assertEqual(code, 0, summary)
+            self.assertEqual(summary["execution_mode"], "single_device_switch")
+            manifest = json.loads(Path(summary["manifest_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["execution_mode"], "single_device_switch")
+            self.assertTrue(manifest["evidence"]["roles"]["initiator"]["screenshot"])
+            self.assertTrue(manifest["evidence"]["roles"]["responder"]["screenshot"])
+
+            # Report builder accepts single_device_switch manifest & renders single-device badge
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("sds_build_report", REPORT_SCRIPT)
+            br = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(br)
+            report = br.build_scenario_report(manifest)
+            self.assertEqual(report["metrics"]["transaction_passed"], 1)
+            html = br.render_scenario_html(report)
+            self.assertIn("single_device_switch", html)
+            self.assertIn("单机切号交易测试报告", html)
+
+            # Linter exempts multi_device for bound single_device_switch case AND enforces destructive_order!
+            lspec = importlib.util.spec_from_file_location("sds_lint_cases", LINT_SCRIPT)
+            lc = importlib.util.module_from_spec(lspec)
+            lspec.loader.exec_module(lc)
+            cases = [
+                {
+                    "id": "TC-SDS-001",
+                    "title": "A用户在单设备发起交换后切号B拒绝并切回A校验关闭态",
+                    "priority": "P0",
+                    "mode": "auto",
+                    "requirement_ids": ["REQ-1"],
+                    "steps": [{"action": "A用户发起交易并切B账号拒绝", "expected": "A账号Closed列表展示Rejected"}],
+                },
+                {
+                    "id": "TC-NORMAL-002",
+                    "title": "普通卡池筛选卡片列表展示",
+                    "priority": "P1",
+                    "mode": "auto",
+                    "requirement_ids": ["REQ-1"],
+                    "steps": [{"action": "在Market页面按稀有度筛选", "expected": "卡片列表刷新并展示对应稀有度卡片"}],
+                },
+            ]
+            res = lc.lint_cases(
+                cases,
+                requirement_ids=["REQ-1"],
+                scenario_bindings={"TC-SDS-001": {"REQ-1"}},
+                single_device_switch_case_ids={"TC-SDS-001"},
+            )
+            codes = {(f["case_id"], f["code"]) for f in res["findings"]}
+            self.assertNotIn(("TC-SDS-001", "unautomatable_auto:multi_device"), codes)
+            self.assertIn(("TC-SDS-001", "destructive_order"), codes)
+
+            # Post-switch MISMATCH (still logged into old account) MUST fail closed before write_once!
+            def mismatch_sds_cmd(cmd, timeout=30.0):
+                if cmd[1] == "replay" and "user_b@example.test" in Path(cmd[2]).read_text(encoding="utf-8"):
+                    # Simulate failed switch leaving old account logged in
+                    return local_device.CmdOut(0, json.dumps({"ok": True}), "")
+                return fake_sds_cmd(cmd, timeout=timeout)
+
+            state.update({"logged_in": "JY75E8V4", "on_profile": False, "created": False, "rejected": False, "on_closed": False})
+            c_mis, s_mis = scenario_runner.run_scenario(
+                sc_path,
+                bind_path,
+                root / "out_sds_mis",
+                tools=tools,
+                run_cmd=mismatch_sds_cmd,
+                lock_dir=root / "locks",
+                journal_db_path=root / "j_sds_mis.sqlite3",
+            )
+            self.assertEqual(c_mis, 1)
+            self.assertEqual(s_mis["status"], "blocked")
+            self.assertIn("MISMATCH", s_mis["stop_reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

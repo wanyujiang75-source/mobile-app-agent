@@ -53,6 +53,7 @@ from device_lease import (
 )
 from scenario_contract import (
     PLACEHOLDER_RE,
+    SWITCH_BUILTIN_VARS,
     CompiledScenario,
     CompiledStage,
     ScenarioContractError,
@@ -93,9 +94,12 @@ class RoleRuntime:
     expected_id_text: str
     account_check: dict[str, Any]
     payment_policy: dict[str, Any]
+    login_identifier: str = ""
+    login_secret_env: str = ""
     session: str = ""
     state_dir: str = ""
     launched: bool = False
+    initial_lines: list[str] | None = None
 
 
 def default_journal_db_path() -> Path:
@@ -548,8 +552,12 @@ def _match_text_with_var_boundaries(template: str, text: str, stage_vars: dict[s
 
 def _has_logged_out_hint(lines: list[str], hints: tuple[str, ...]) -> bool:
     for ln in lines:
+        ln_lower = ln.lower()
         for h in hints:
-            if not h or h not in ln:
+            if not h:
+                continue
+            h_lower = h.lower()
+            if h_lower not in ln_lower:
                 continue
             # Avoid false-positive on logged-in profile settings containing "退出登录"
             if h == "登录" and ("退出登录" in ln or "注销登录" in ln):
@@ -656,7 +664,7 @@ def _match_wait_conditions(lines: list[str], match: dict[str, Any], stage_vars: 
             line for line in lines
             if all(_match_text_with_var_boundaries(field, line, stage_vars) for field in fields)
         ]
-        if len(matching_rows) != 1:
+        if len(set(matching_rows)) != 1:
             return False
     return True
 
@@ -724,21 +732,22 @@ class ScenarioAgentAdapter:
             "--session",
             role.session,
             "--relaunch",
-            "--no-snapshot",
             "--json",
         ]
         res = self.run_cmd(cmd, timeout=120.0)
         err = _agent_error(res)
         if not err:
             role.launched = True
+            init_lines, _ = _snapshot_lines(res)
+            role.initial_lines = init_lines or None
         return err
 
     def snapshot(self, role: RoleRuntime, *, timeout_s: float = 30.0) -> tuple[list[str], str]:
         if timeout_s < MIN_STEP_BUDGET_S:
             return [], f"monotonic timeout budget exhausted ({timeout_s:.3f}s < {MIN_STEP_BUDGET_S}s)"
         timeout_ms = max(250, int(timeout_s * 1000))
-        cmd = [self.binary, "snapshot", "--timeout", str(timeout_ms), *self._session_flags(role), "--json"]
-        res = self.run_cmd(cmd, timeout=timeout_s)
+        cmd = [self.binary, "snapshot", "-i", "--timeout", str(timeout_ms), *self._session_flags(role), "--json"]
+        res = self.run_cmd(cmd, timeout=timeout_s + 5.0)
         err = _agent_error(res)
         if err:
             return [], err
@@ -803,7 +812,7 @@ class ScenarioAgentAdapter:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.unlink(missing_ok=True)
         cmd = [self.binary, "screenshot", str(dest), *self._session_flags(role), "--json"]
-        res = self.run_cmd(cmd, timeout=25.0)
+        res = self.run_cmd(cmd, timeout=45.0)
         captured_ms = int(time.time() * 1000)
         err = _agent_error(res)
         if err:
@@ -854,6 +863,8 @@ def run_scenario(
             "validate_only": True,
             "scenario_id": compiled.id,
             "scenario_type": compiled.scenario_type,
+            "execution_mode": compiled.execution_mode,
+            "restores_initial_role": compiled.restores_initial_role,
             "case_id": compiled.case_id,
             "environment": compiled.environment,
             "scenario_sha256": compiled.scenario_sha256,
@@ -895,6 +906,8 @@ def run_scenario(
             expected_id_text=acct["expected_id_text"],
             account_check=r["account_check"],
             payment_policy=r["payment_policy"],
+            login_identifier=str(acct.get("login_identifier") or ""),
+            login_secret_env=str(acct.get("login_secret_env") or ""),
         )
 
     # P0-6: Actual ios_iap_sandbox submission is fail-closed in v1.3.0 until verified build/env proof exists.
@@ -920,6 +933,7 @@ def run_scenario(
     for rt in runtimes.values():
         lease_keys.append(device_resource_key(rt.platform, rt.serial))
         lease_keys.append(account_resource_key(compiled.environment, rt.account_id))
+    lease_keys = list(dict.fromkeys(lease_keys))
 
     try:
         lease_group = acquire_leases(
@@ -951,6 +965,9 @@ def run_scenario(
     stop_reason = ""
     write_committed_or_unknown = False
     tx_finalized = False
+    is_single_device = compiled.execution_mode == "single_device_switch"
+    active_role = compiled.stages[0].role
+    role_checkpoints: dict[str, dict[str, Any]] = {}
 
     def verify_role_identity(
         rt: RoleRuntime,
@@ -961,7 +978,7 @@ def run_scenario(
         if existing_lines is not None:
             lines = existing_lines
         else:
-            lines, snap_err = adapter.snapshot(rt, timeout_s=20.0)
+            lines, snap_err = adapter.snapshot(rt, timeout_s=50.0)
             if snap_err:
                 return (
                     False,
@@ -974,8 +991,8 @@ def run_scenario(
         } | {other.account_id for other in runtimes.values() if other.role != rt.role}
 
         id_state, id_detail, observed = _evaluate_account_identity(lines, rt, other_ids, phase=phase)
-        if id_state == "UNKNOWN" and phase == "pre_write" and rt.account_check.get("_probe_flow_text"):
-            # Controlled read-only identity probe when the write page itself doesn't display the account ID
+        if id_state == "UNKNOWN" and phase in {"startup", "pre_write", "post_switch"} and rt.account_check.get("_probe_flow_text"):
+            # Controlled navigation/read-only identity probe when the active page doesn't display the account ID
             probe_dir = out_dir / "probes"
             probe_dir.mkdir(parents=True, exist_ok=True)
             fd, tmp_probe = tempfile.mkstemp(prefix=f"probe-{rt.role}-", suffix=".yaml", dir=str(probe_dir))
@@ -983,7 +1000,7 @@ def run_scenario(
             tmp_probe_path = Path(tmp_probe)
             try:
                 tmp_probe_path.write_text(str(rt.account_check["_probe_flow_text"]), encoding="utf-8")
-                probe_err, _ = adapter.replay_stage_yaml(rt, tmp_probe_path, timeout_s=30.0)
+                probe_err, _ = adapter.replay_stage_yaml(rt, tmp_probe_path, timeout_s=60.0)
                 if probe_err:
                     return (
                         False,
@@ -991,7 +1008,7 @@ def run_scenario(
                         f"role '{rt.role}' account probe failed: {redact_text(probe_err, tuple(sensitive_values))}",
                         lines,
                     )
-                probe_lines, p_snap_err = adapter.snapshot(rt, timeout_s=20.0)
+                probe_lines, p_snap_err = adapter.snapshot(rt, timeout_s=50.0)
                 if p_snap_err:
                     return (
                         False,
@@ -1000,7 +1017,7 @@ def run_scenario(
                         lines,
                     )
                 id_state, id_detail, observed = _evaluate_account_identity(
-                    probe_lines, rt, other_ids, phase="pre_write"
+                    probe_lines, rt, other_ids, phase=phase
                 )
                 # RC-03: NEVER return stale pre-probe `lines`! Re-use the live post-probe snapshot for pre_submit_check!
                 lines = probe_lines
@@ -1016,49 +1033,77 @@ def run_scenario(
             )
         return True, "passed", observed, lines
 
-    def capture_all_roles_evidence(tag: str) -> dict[str, Any]:
+    def capture_single_role_evidence(rt: RoleRuntime, tag: str) -> dict[str, Any]:
         ev_dir = out_dir / tag
         ev_dir.mkdir(parents=True, exist_ok=True)
-        shot_timestamps: dict[str, int] = {}
+        t0 = int(time.time() * 1000)
+        shot_path = ev_dir / f"{rt.role}.png"
+        if rt.launched:
+            try:
+                png_b64, shot_ms, shot_err = adapter.screenshot(rt, shot_path)
+            except Exception as exc:
+                png_b64, shot_ms, shot_err = "", int(time.time() * 1000), f"screenshot exception: {exc}"
+            try:
+                lines, snap_err = adapter.snapshot(rt, timeout_s=45.0)
+            except Exception as exc:
+                lines, snap_err = [], f"snapshot exception: {exc}"
+        else:
+            png_b64, shot_ms, shot_err = "", int(time.time() * 1000), "role session not launched"
+            lines, snap_err = [], "role session not launched"
+        snap_ms = int(time.time() * 1000)
+        redacted_lines = [redact_text(ln, tuple(sensitive_values)) for ln in lines[:120]]
+        return {
+            "role": rt.role,
+            "platform": rt.platform,
+            "device_kind": rt.device_kind,
+            "serial": rt.serial,
+            "captured_at_ms": shot_ms,
+            "snapshot_at_ms": snap_ms,
+            "duration_ms": snap_ms - t0,
+            "screenshot": png_b64,
+            "screenshot_path": str(shot_path) if png_b64 else "",
+            "screenshot_error": redact_text(shot_err, tuple(sensitive_values)) if shot_err else "",
+            "ui_excerpt": "\n".join(redacted_lines)[:8000],
+            "snapshot_error": redact_text(snap_err, tuple(sensitive_values)) if snap_err else "",
+        }
+
+    def capture_all_roles_evidence(tag: str) -> dict[str, Any]:
+        if is_single_device:
+            roles_ev: dict[str, Any] = {}
+            active_rt = runtimes[active_role]
+            roles_ev[active_role] = capture_single_role_evidence(active_rt, tag)
+            for rname, rt in runtimes.items():
+                if rname == active_role:
+                    continue
+                if rname in role_checkpoints:
+                    roles_ev[rname] = role_checkpoints[rname]
+                else:
+                    roles_ev[rname] = {
+                        "role": rt.role,
+                        "platform": rt.platform,
+                        "device_kind": rt.device_kind,
+                        "serial": rt.serial,
+                        "captured_at_ms": 0,
+                        "snapshot_at_ms": 0,
+                        "duration_ms": 0,
+                        "screenshot": "",
+                        "screenshot_path": "",
+                        "screenshot_error": "role not yet activated on shared device before switch",
+                        "ui_excerpt": "",
+                        "snapshot_error": "role not yet activated on shared device before switch",
+                    }
+            ts_vals = [int(ev.get("captured_at_ms") or 0) for ev in roles_ev.values() if ev.get("captured_at_ms")]
+            skew_ms = (max(ts_vals) - min(ts_vals)) if len(ts_vals) >= 2 else 0
+            return {"capture_skew_ms": skew_ms, "roles": roles_ev}
 
         def _cap(rt: RoleRuntime) -> tuple[str, dict[str, Any]]:
-            t0 = int(time.time() * 1000)
-            shot_path = ev_dir / f"{rt.role}.png"
-            if rt.launched:
-                try:
-                    png_b64, shot_ms, shot_err = adapter.screenshot(rt, shot_path)
-                except Exception as exc:
-                    png_b64, shot_ms, shot_err = "", int(time.time() * 1000), f"screenshot exception: {exc}"
-                try:
-                    lines, snap_err = adapter.snapshot(rt, timeout_s=15.0)
-                except Exception as exc:
-                    lines, snap_err = [], f"snapshot exception: {exc}"
-            else:
-                png_b64, shot_ms, shot_err = "", int(time.time() * 1000), "role session not launched"
-                lines, snap_err = [], "role session not launched"
-            snap_ms = int(time.time() * 1000)
-            shot_timestamps[rt.role] = shot_ms
-            redacted_lines = [redact_text(ln, tuple(sensitive_values)) for ln in lines[:120]]
-            return rt.role, {
-                "role": rt.role,
-                "platform": rt.platform,
-                "device_kind": rt.device_kind,
-                "serial": rt.serial,
-                "captured_at_ms": shot_ms,
-                "snapshot_at_ms": snap_ms,
-                "duration_ms": snap_ms - t0,
-                "screenshot": png_b64,
-                "screenshot_path": str(shot_path) if png_b64 else "",
-                "screenshot_error": redact_text(shot_err, tuple(sensitive_values)) if shot_err else "",
-                "ui_excerpt": "\n".join(redacted_lines)[:8000],
-                "snapshot_error": redact_text(snap_err, tuple(sensitive_values)) if snap_err else "",
-            }
+            return rt.role, capture_single_role_evidence(rt, tag)
 
-        roles_ev: dict[str, Any] = {}
+        roles_ev = {}
         with ThreadPoolExecutor(max_workers=len(runtimes)) as pool:
             for rname, rec in pool.map(_cap, runtimes.values()):
                 roles_ev[rname] = rec
-        ts_vals = list(shot_timestamps.values())
+        ts_vals = [int(ev.get("captured_at_ms") or 0) for ev in roles_ev.values() if ev.get("captured_at_ms")]
         skew_ms = (max(ts_vals) - min(ts_vals)) if len(ts_vals) >= 2 else 0
         return {"capture_skew_ms": skew_ms, "roles": roles_ev}
 
@@ -1086,29 +1131,53 @@ def run_scenario(
                     stop_reason = f"device preflight failed for role '{rt.role}' ({rt.device_kind} {rt.serial}): {reason}"
                     break
 
-        # 2. Launch each role's app EXACTLY ONCE with pinned per-role --state-dir
+        # 2. Launch app(s) EXACTLY ONCE with pinned --state-dir
         state_root = out_dir / "sessions"
         if overall_status == "passed":
-            for rt in runtimes.values():
-                err = adapter.open_once(rt, state_root=state_root)
+            if is_single_device:
+                init_rt = runtimes[active_role]
+                err = adapter.open_once(init_rt, state_root=state_root)
                 if err:
                     overall_status = "blocked" if "DEVICE_IN_USE" in err else "error"
-                    stop_reason = f"role '{rt.role}' initial launch failed: {redact_text(err)}"
-                    break
+                    stop_reason = f"shared device initial launch failed: {redact_text(err)}"
+                else:
+                    for other_rt in runtimes.values():
+                        if other_rt.role != init_rt.role:
+                            other_rt.session = init_rt.session
+                            other_rt.state_dir = init_rt.state_dir
+                            other_rt.launched = init_rt.launched
+            else:
+                for rt in runtimes.values():
+                    err = adapter.open_once(rt, state_root=state_root)
+                    if err:
+                        overall_status = "blocked" if "DEVICE_IN_USE" in err else "error"
+                        stop_reason = f"role '{rt.role}' initial launch failed: {redact_text(err)}"
+                        break
 
-        # 3. Startup 4-state account identity verification on ALL roles (and confirm distinct observed IDs)
+        # 3. Startup 4-state account identity verification
         if overall_status == "passed":
-            observed_identities: dict[str, str] = {}
-            for rt in runtimes.values():
-                ok_id, id_status, detail_or_obs, _ = verify_role_identity(rt, phase="startup")
-                if not ok_id:
-                    overall_status = id_status
-                    stop_reason = detail_or_obs
-                    break
-                observed_identities[rt.role] = detail_or_obs
-            if overall_status == "passed" and len(set(observed_identities.values())) != len(runtimes):
-                overall_status = "blocked"
-                stop_reason = "distinct roles observed identical account identity on devices"
+            if is_single_device:
+                if compiled.stages[0].effect != "switch_account":
+                    ok_id, id_status, detail_or_obs, _ = verify_role_identity(
+                        runtimes[active_role], phase="startup", existing_lines=runtimes[active_role].initial_lines
+                    )
+                    if not ok_id:
+                        overall_status = id_status
+                        stop_reason = detail_or_obs
+            else:
+                observed_identities: dict[str, str] = {}
+                for rt in runtimes.values():
+                    ok_id, id_status, detail_or_obs, _ = verify_role_identity(
+                        rt, phase="startup", existing_lines=rt.initial_lines
+                    )
+                    if not ok_id:
+                        overall_status = id_status
+                        stop_reason = detail_or_obs
+                        break
+                    observed_identities[rt.role] = detail_or_obs
+                if overall_status == "passed" and len(set(observed_identities.values())) != len(runtimes):
+                    overall_status = "blocked"
+                    stop_reason = "distinct roles observed identical account identity on devices"
 
         # 4. Execute stages sequentially with preserved App state
         if overall_status == "passed":
@@ -1125,7 +1194,7 @@ def run_scenario(
                     "status": "passed",
                     "execution_status": "passed",
                     "assertion_status": "passed",
-                    "commit_status": "not_applicable" if stage.effect == "observe" else "PREPARED",
+                    "commit_status": "PREPARED" if stage.effect == "write_once" else "not_applicable",
                     "observation_outcome": "",
                     "refreshes_used": 0,
                     "started_at_ms": started_ms,
@@ -1276,12 +1345,42 @@ def run_scenario(
                                 stop_reason = redact_text(f"stage '{stage.id}': {rec['log']}", tuple(sensitive_values))
                                 break
 
+                    # 4b-switch. In single_device_switch mode, capture previous role's checkpoint evidence before switching away
+                    if stage.effect == "switch_account":
+                        if active_role != stage.role:
+                            role_checkpoints[active_role] = capture_single_role_evidence(
+                                runtimes[active_role], f"checkpoint-{active_role}-before-{stage.id}"
+                            )
+                        if rt.login_identifier:
+                            stage_vars["login_identifier"] = rt.login_identifier
+                        if rt.login_secret_env:
+                            sec_val = os.environ.get(rt.login_secret_env, "")
+                            if not sec_val:
+                                rec["status"] = "blocked"
+                                rec["execution_status"] = "blocked"
+                                rec["assertion_status"] = "blocked"
+                                rec["log"] = (
+                                    f"switch_account requires env var '{rt.login_secret_env}' to be set for role '{rt.role}'"
+                                )
+                                rec["ended_at_ms"] = int(time.time() * 1000)
+                                stage_records.append(rec)
+                                overall_status = "blocked"
+                                stop_reason = rec["log"]
+                                break
+                            stage_vars["login_secret"] = sec_val
+                            sensitive_values.append(sec_val)
+
                     # 4c. Execute Stage YAML (if present) with AST-safe rendering + global SQLite write_once journal
                     if stage.flow_path is not None:
+                        allowed_render_vars = (
+                            set(stage.inputs.keys()) | SWITCH_BUILTIN_VARS
+                            if stage.effect == "switch_account"
+                            else set(stage.inputs.keys())
+                        )
                         rendered_yaml = render_stage_yaml(
                             stage.flow_text,
                             stage_vars,
-                            allowed_vars=set(stage.inputs.keys()),
+                            allowed_vars=allowed_render_vars,
                             expected_app_id=rt.app_id,
                             effect=stage.effect,
                             payment_mode=rt.payment_policy["mode"],
@@ -1328,9 +1427,24 @@ def run_scenario(
                         finally:
                             tmp_yaml_path.unlink(missing_ok=True)
 
+                    # 4c-post-switch. Immediately confirm switched-to role identity via 4-state verification
+                    if stage.effect == "switch_account":
+                        ok_id, id_status, detail_or_obs, _ = verify_role_identity(rt, phase="post_switch")
+                        if not ok_id:
+                            rec["status"] = id_status
+                            rec["execution_status"] = id_status
+                            rec["assertion_status"] = "unknown" if id_status == "error" else "blocked"
+                            rec["log"] = detail_or_obs
+                            rec["ended_at_ms"] = int(time.time() * 1000)
+                            stage_records.append(rec)
+                            overall_status = id_status
+                            stop_reason = detail_or_obs
+                            break
+                        active_role = stage.role
+
                     # 4d. Variable export & post-stage assertions (ONLY confirm write_once AFTER receipt checks pass!)
                     if stage.exports or stage.assert_spec:
-                        lines, snap_err = adapter.snapshot(rt, timeout_s=20.0)
+                        lines, snap_err = adapter.snapshot(rt, timeout_s=50.0)
                         if snap_err:
                             if stage.effect == "write_once":
                                 rec["status"] = "unknown"
@@ -1390,10 +1504,10 @@ def run_scenario(
                                     ln for ln in lines
                                     if all(_match_text_with_var_boundaries(f, ln, stage_vars) for f in row_fields)
                                 ]
-                                if len(matched_rows) != 1:
+                                if len(set(matched_rows)) != 1:
                                     rec["assertion_status"] = "failed"
                                     rec["log"] = redact_text(
-                                        f"stage assert same_row_fields matched {len(matched_rows)} rows (expected 1)",
+                                        f"stage assert same_row_fields matched {len(set(matched_rows))} distinct rows (expected 1)",
                                         tuple(sensitive_values),
                                     )
                             if rec["assertion_status"] != "passed":
@@ -1488,6 +1602,7 @@ def run_scenario(
             "requirement_id": compiled.requirement_id,
             "scenario_id": compiled.id,
             "scenario_type": compiled.scenario_type,
+            "execution_mode": compiled.execution_mode,
             "case_id": compiled.case_id,
             "title": compiled.title,
             "environment": compiled.environment,
@@ -1545,11 +1660,17 @@ def run_scenario(
                 )
             except Exception:
                 pass
+        closed_sessions: set[str] = set()
         for rt in runtimes.values():
-            try:
-                adapter.close(rt)
-            except Exception:
-                pass
+            if rt.session and rt.session not in closed_sessions:
+                closed_sessions.add(rt.session)
+                try:
+                    adapter.close(rt)
+                except Exception:
+                    pass
+            else:
+                rt.session = ""
+                rt.launched = False
         lease_group.release()
 
     exit_code = 0 if overall_status == "passed" else 1
@@ -1557,6 +1678,7 @@ def run_scenario(
         "ok": overall_status == "passed",
         "scenario_run_id": scenario_run_id,
         "scenario_id": compiled.id,
+        "execution_mode": compiled.execution_mode,
         "status": overall_status,
         "defect_label": defect_label,
         "reproduction_status": reproduction_status,
