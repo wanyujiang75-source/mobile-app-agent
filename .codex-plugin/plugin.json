@@ -1,7 +1,7 @@
 {
   "name": "mobile-app-agent",
   "version": "1.2.2",
-  "description": "本地移动测试插件：飞书 PRD/埋点提取、用例设计、AI 预审与人工确认、agent-device 增量探查、Android/iOS 双引擎批量跑测、数数三层埋点验收（含 /querySql 查库对账）、跨端双机/单机切号多账号交易编排（run-scenario）、Bombadil 探索测试及离线 HTML/JSON 验收报告。",
+  "description": "本地移动端自动化测试插件：飞书需求/埋点提取、用例预审、Android/iOS 双引擎跑测、数数三层埋点查库验收、跨端双机/单机切号交易、Bombadil 探索与离线报告。",
   "author": {
     "name": "wanyujiang75-source"
   },
@@ -11,8 +11,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Mobile App Agent",
-    "shortDescription": "AI 预审与双引擎真机跑测，支持数数三层埋点查库验收、跨端双机/单机切号交易与离线报告。",
-    "longDescription": "mobile-app-agent 串联 app-test-design（飞书 PRD/埋点提取与用例设计）、app-test-review（单轮 AI 预审与 lint_cases 静态门禁）、app-test-runner（Android/iOS 双引擎批量执行、数数 ThinkingData 端侧+回执+/querySql 三层埋点对账、multi_device 跨端双机与 single_device_switch 单机切号多账号交易编排、Bombadil 属性探索）和 app-test-report（离线精装 HTML/JSON 报告，含 tracking-report-v1 与 scenario-report-v1）。",
+    "shortDescription": "本地 Android/iOS 自动化测试：用例预审、双引擎跑测、数数埋点查库、多账号交易与离线报告。",
+    "longDescription": "支持飞书 PRD 与埋点表提取、P0/P1/P2 用例设计与 AI 预审、Android/iOS 双引擎批量跑测、数数三层埋点查库对账、跨端双机与单机切号交易编排、Bombadil 属性探索及离线 HTML/JSON 报告。",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [

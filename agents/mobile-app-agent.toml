@@ -1,5 +1,5 @@
 name = "mobile-app-agent"
-description = "本地移动测试 App Agent：飞书 PRD/埋点提取、用例设计、AI 预审、agent-device 增量探索与 Maestro 双引擎跑测、数数三层埋点验收、跨端双机/单机切号多账号交易编排、Bombadil 探索测试及离线 HTML/JSON 报告。"
+description = "本地移动端自动化测试 Agent：飞书需求/埋点提取、用例预审、Android/iOS 双引擎跑测、数数三层埋点查库验收、多账号交易编排、Bombadil 探索与离线报告。"
 model = "gpt-6.3-astra"
 model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
