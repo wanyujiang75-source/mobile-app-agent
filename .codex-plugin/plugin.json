@@ -1,7 +1,7 @@
 {
   "name": "mobile-app-agent",
   "version": "1.2.2",
-  "description": "本地移动测试插件：用例设计、AI 预审与人工确认、agent-device 增量探查、Android/iOS 双引擎批量跑测、跨端双机多账号交易编排（run-scenario）及离线 HTML/JSON 验收报告。",
+  "description": "本地移动测试插件：飞书 PRD/埋点提取、用例设计、AI 预审与人工确认、agent-device 增量探查、Android/iOS 双引擎批量跑测、数数三层埋点验收（含 /querySql 查库对账）、跨端双机/单机切号多账号交易编排（run-scenario）、Bombadil 探索测试及离线 HTML/JSON 验收报告。",
   "author": {
     "name": "wanyujiang75-source"
   },
@@ -11,16 +11,19 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Mobile App Agent",
-    "shortDescription": "AI 预审与人工确认后，用 agent-device @ref 极速探索并统一 Maestro YAML 双引擎真机跑测。",
-    "longDescription": "mobile-app-agent 串联 app-test-design 用例设计、app-test-review 单轮 AI 预审与人工确认、app-test-runner 真机批量执行和 app-test-report 离线报告。探索阶段用 agent-device 的 @ref 精简快照快速定位真实控件，统一输出标准 Maestro YAML（同时兼容 .ad）。run-suite --engine auto 按平台智能路由：Android 优先直走更快的 Maestro（缺 Maestro 时走 agent-device），iOS 优先走 agent-device --maestro 共享单会话并自动回退 WDA。断言失败自动二次复现并保留截图。",
+    "shortDescription": "AI 预审与双引擎真机跑测，支持数数三层埋点查库验收、跨端双机/单机切号交易与离线报告。",
+    "longDescription": "mobile-app-agent 串联 app-test-design（飞书 PRD/埋点提取与用例设计）、app-test-review（单轮 AI 预审与 lint_cases 静态门禁）、app-test-runner（Android/iOS 双引擎批量执行、数数 ThinkingData 端侧+回执+/querySql 三层埋点对账、multi_device 跨端双机与 single_device_switch 单机切号多账号交易编排、Bombadil 属性探索）和 app-test-report（离线精装 HTML/JSON 报告，含 tracking-report-v1 与 scenario-report-v1）。",
     "developerName": "Local developer",
     "category": "Productivity",
     "capabilities": [
       "AI Pre-Review + Human Sign-off",
       "agent-device @ref Incremental Exploration",
       "Unified Maestro YAML + Platform-Smart Dual Engine",
+      "ThinkingData 3-Layer Tracking QA & /querySql Verification",
+      "Cross-Device & Single-Device-Switch Multi-Account Trading (run-scenario)",
+      "Bombadil Exploratory Fuzzing (explore-fuzz)",
       "Android USB & AVD E2E",
-      "iOS Real Device WDA",
+      "iOS Real Device & Simulator",
       "Auto 2nd-Attempt Defect Reproduction",
       "Offline HTML/JSON QA Report"
     ],
